@@ -286,6 +286,37 @@ describe("layoutChart", async () => {
     }
   });
 
+  test("edges into one state from a container and from states inside it arrive in order: none cross", async () => {
+    // a checkout whose steps and the checkout itself can each give up: every way out reaches "abandoned"
+    const m = await load(`<scxml ${NS} initial="checkout">
+      <state id="checkout" initial="cart">
+        <transition event="session.expired" target="abandoned"/>
+        <transition event="customer.left" target="abandoned"/>
+        <state id="cart"><transition event="cart.ok" target="address"/><transition event="cart.emptied" target="abandoned"/></state>
+        <state id="address"><transition event="address.ok" target="placed"/><transition event="address.refused" target="abandoned"/>
+          <transition event="address.unreachable" target="abandoned"/></state>
+      </state>
+      <final id="placed"/><final id="abandoned"/></scxml>`);
+    const cross = (
+      p1: { x: number; y: number },
+      p2: { x: number; y: number },
+      p3: { x: number; y: number },
+      p4: { x: number; y: number },
+    ) => {
+      const d = (a: typeof p1, b: typeof p1, c: typeof p1) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+      return d(p3, p4, p1) * d(p3, p4, p2) < -1e-6 && d(p1, p2, p3) * d(p1, p2, p4) < -1e-6;
+    };
+    for (const direction of ["right", "down"] as const) {
+      const l = lay(m, direction);
+      check(l);
+      const segs = l.edges.map((e) => e.points.slice(1).map((q, i) => [e.points[i]!, q] as const));
+      let n = 0;
+      for (let i = 0; i < segs.length; i++)
+        for (let j = i + 1; j < segs.length; j++) for (const [a, b] of segs[i]!) for (const [c, d] of segs[j]!) if (cross(a, b, c, d)) n++;
+      expect(n).toBe(0);
+    }
+  });
+
   test("a check that refuses in many ways still steps straight on to the next one", async () => {
     // its box grows to hold every refusal's label; the next state lines up with the port it leaves from
     const reasons = ["missing", "malformed", "expired", "revoked", "not.allowed", "too.large"];

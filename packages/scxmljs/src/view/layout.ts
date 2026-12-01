@@ -701,8 +701,7 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
           if (lg >= 0 && slotGap(t) === undefined) gapLabel[lg] = Math.max(gapLabel[lg]!, stack(lg, a, t));
           // past where they join, the edges of a bundle (a trunk, or one box's long edges to one box)
           // share one channel
-          const bundle =
-            nb.layer <= na.layer + 1 ? undefined : info.trunks.has(b) ? `trunk ${b.id}` : `${drawn(t.source).id} ${drawn(target).id}`;
+          const bundle = nb.layer <= na.layer + 1 ? undefined : info.trunks.has(b) ? `trunk ${b.id}` : `${a.id} ${drawn(target).id}`;
           for (let l = lo; l < hi; l++) {
             if (bundle && l > na.layer) {
               if (sharedChannels.has(`${bundle}|${l}`)) continue;
@@ -884,7 +883,23 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
           for (const n of layers[d.layer]!)
             if (n.kind !== "dummy" || straight.has(n)) candidates.push(n.y - sp.edge - h / 2, n.y + n.h + sp.edge + h / 2);
         const bends = (y: number) => Number(y < f0 || y > f1) + Number(y < t0 || y > t1);
-        const cost = (y: number) => bends(y) * 1e6 + Math.abs(y - y0) + Math.abs(y - y1);
+        // the other edges it would cross: in each gap it passes, two segments cross when their ends are in
+        // opposite orders on the gap's two sides (its own ends where its ports can meet the level)
+        const own = new Set(chain);
+        const crossings = (y: number) => {
+          let n = 0;
+          for (let g = from.layer; g < to.layer; g++) {
+            const yIn = g === from.layer ? Math.min(f1, Math.max(f0, y)) : y;
+            const yOut = g === to.layer - 1 ? Math.min(t1, Math.max(t0, y)) : y;
+            for (const e of segments) {
+              if (e.from.layer !== g || own.has(e.from) || own.has(e.to)) continue;
+              if (e.from === from || e.to === to) continue; // sharing a box: its ports keep them apart
+              if ((yIn - center(e.from)) * (yOut - center(e.to)) < 0) n += e.weight;
+            }
+          }
+          return n;
+        };
+        const cost = (y: number) => crossings(y) * 1e9 + bends(y) * 1e6 + Math.abs(y - y0) + Math.abs(y - y1);
         let level: number | undefined;
         for (const y of candidates) if (clear(chain, y) && (level === undefined || cost(y) < cost(level))) level = y;
         chain.forEach((d, i) => {
@@ -1261,6 +1276,8 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
   const cy = (s: StateNode) => R(s).y + R(s).h / 2;
   const cx = (s: StateNode) => R(s).x + R(s).w / 2;
   const trunkOf = (p: Pending) => (p.to.parent === p.container ? infos.get(p.container)!.trunks.get(p.to) : undefined);
+  /** forward edges to the next layer out of boxes nested in a child, per (child, target) */
+  const outOfNested = new Map<string, number>();
   /** the corridor (dummy chain) a long edge between siblings' subtrees runs through, or none */
   const chainOf = (p: Pending) => {
     const c = p.container;
@@ -1275,9 +1292,23 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
   const bundleOf = (p: Pending): string | undefined => {
     if (p.route !== "forward") return undefined;
     if (trunkOf(p)) return `trunk ${p.to.id}`;
-    return chainOf(p)?.length ? `${p.from.id} ${p.to.id}` : undefined;
+    // keyed by the child it leaves: edges from boxes nested in one child merge once out of it
+    const key = `${childOf(p.container, p.from)!.id} ${p.to.id}`;
+    if (chainOf(p)?.length) return key;
+    // to the next layer: edges out of boxes nested in one child, two or more into one box, merge
+    // in the gap they come into (a direct one is straight already, merging would bend it)
+    return (outOfNested.get(key) ?? 0) > 1 ? `out ${key}` : undefined;
   };
+  /** the gap a bundle's edges join in: past it they run in one channel (out of nested boxes: in it) */
+  const joins = (p: Pending, a: number) => (bundleOf(p)?.startsWith("out ") ? a - 1 : a);
   const bundlePorts = new Map<string, Attachment>();
+  for (const p of pending) {
+    if (p.route !== "forward" || trunkOf(p) || chainOf(p)?.length || p.to.parent !== p.container) continue;
+    const A = childOf(p.container, p.from)!;
+    if (A === p.from) continue;
+    const key = `${A.id} ${p.to.id}`;
+    outOfNested.set(key, (outOfNested.get(key) ?? 0) + 1);
+  }
   /** edges through one corridor that don't merge (a bundle, and a back edge the other way) each keep
    *  a lane of their own across it, so none runs on another and splits off just before its arrow */
   const lane = new Map<Pending, number>();
@@ -1308,8 +1339,9 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
         p.start = at(p.from, "far", next(p), labelCanon(p.transition).h + sp.label);
         const bundle = bundleOf(p);
         if (bundle) {
-          const last = (trunkOf(p) ?? chainOf(p)!).at(-1)!;
-          p.end = bundlePorts.get(bundle) ?? bundlePorts.set(bundle, at(p.to, "near", contentOrigin(p.container).y + last.y)).get(bundle)!;
+          const last = (trunkOf(p) ?? chainOf(p))?.at(-1);
+          const key = last ? contentOrigin(p.container).y + last.y : cy(childOf(p.container, p.from)!);
+          p.end = bundlePorts.get(bundle) ?? bundlePorts.set(bundle, at(p.to, "near", key)).get(bundle)!;
         } else p.end = at(p.to, "near", cy(p.from));
         break;
       }
@@ -1338,17 +1370,83 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
         break;
     }
   }
+  // hierarchy-aware exits: leave nested boxes on one side without crossing their siblings
+  const visibleKids = (P: StateNode) => (P.kind === "parallel" ? P.children : [...P.children, ...P.history]);
+  const escapes = new Map<StateNode, number>();
+  const gutter = (P: StateNode, y: number) => {
+    const i = escapes.get(P) ?? 0;
+    escapes.set(P, i + 1);
+    const PR = R(P);
+    const top = contentOrigin(P).y - sp.padding / 2;
+    const bottom = PR.y + PR.h - sp.padding / 2;
+    return { gy: Math.abs(y - top) <= Math.abs(y - bottom) ? top : bottom, off: sp.edge * (0.6 + (i % 3) * 0.4) };
+  };
+  /** From `start` on a side of `from` (dir +1 = far, −1 = near) out through the same side of its ancestor `upTo`;
+   *  a detour around a sibling takes the gutter on the side of `toward`, where the edge goes on (else of where it is) */
+  const exit = (from: StateNode, upTo: StateNode, start: Point, dir: 1 | -1, toward?: number): Point[] => {
+    const pts = [start];
+    let cur = from;
+    let p = start;
+    while (cur !== upTo) {
+      const P = cur.parent!;
+      const PR = R(P);
+      const cr = R(cur);
+      const border = dir > 0 ? PR.x + PR.w : PR.x;
+      const blocked = visibleKids(P).some((k) => {
+        if (k === cur) return false;
+        const r = R(k);
+        const beyond = dir > 0 ? r.x >= cr.x + cr.w - 0.5 : r.x + r.w <= cr.x + 0.5;
+        return beyond && r.y - 2 < p.y && p.y < r.y + r.h + 2;
+      });
+      if (blocked) {
+        const { gy, off } = gutter(P, toward ?? p.y);
+        // forward, past the labels at the start of the gap after its layer first: its own label sits there
+        const info = infos.get(P);
+        const l = info?.nodes.get(cur)?.layer;
+        const zone =
+          dir > 0 && info && l !== undefined && l < info.layers.length - 1
+            ? contentOrigin(P).x + info.layerX[l]! + info.layerW[l]! + info.gapLabel[l]! - (cr.x + cr.w)
+            : 0;
+        const xe = dir > 0 ? cr.x + cr.w + Math.max(0, zone) + off : cr.x - off;
+        pts.push({ x: xe, y: p.y }, { x: xe, y: gy });
+        p = { x: border, y: gy };
+      } else p = { x: border, y: p.y };
+      pts.push(p);
+      cur = P;
+    }
+    return pts;
+  };
+  /** Through `upTo`'s side into `end` on the same side of `to` (the reverse of an exit; `toward`: where it comes from). */
+  const enter = (to: StateNode, upTo: StateNode, end: Point, dir: 1 | -1, toward?: number) => exit(to, upTo, end, dir, toward).reverse();
+  /** where a forward edge leaving a nested box enters its container's gap: the end of its exit, worked
+   *  out without taking a gutter slot (the real exit, routed later, takes it) */
+  const leaves = (p: Pending): number => {
+    const A = childOf(p.container, p.from)!;
+    if (A === p.from) return p.start!.at;
+    const saved = new Map(escapes);
+    const S = R(p.from);
+    const y = exit(p.from, A, { x: S.x + S.w, y: p.start!.at }, 1, next(p)).at(-1)!.y;
+    escapes.clear();
+    for (const [k, v] of saved) escapes.set(k, v);
+    return y;
+  };
   /** where an edge between sibling boxes reaches the box on the later layer: level with the port it
    *  leaves from, or with the last dummy of its corridor */
-  const arrives = new Map<Attachment, number | Attachment>();
+  const arrives = new Map<Attachment, number | Attachment | (() => number)>();
+  /** where an arrival's edge comes from, once the far sides' ports are placed */
+  const from = (v: number | Attachment | (() => number)) => (typeof v === "number" ? v : typeof v === "function" ? v() : v.at);
   for (const p of pending) {
     if (p.route !== "forward" && p.route !== "reversed") continue;
     const fwd = p.route === "forward";
     const [early, late] = fwd ? [p.from, p.to] : [p.to, p.from];
     const c = p.container;
-    if (early.parent !== c || late.parent !== c) continue; // nested ends may detour around siblings
-    const last = (fwd && trunkOf(p)?.at(-1)) || infos.get(c)!.chains.get(`${early.id}→${late.id}`)?.at(-1);
-    arrives.set(fwd ? p.end! : p.start!, last ? contentOrigin(c).y + last.y + last.h / 2 + (lane.get(p) ?? 0) : fwd ? p.start! : p.end!);
+    // a nested end may detour around siblings: an edge into a nested box is left alone, one out of
+    // a nested box comes from where its exit leaves its container
+    if (late.parent !== c || (!fwd && early.parent !== c)) continue;
+    const last = (fwd && trunkOf(p)?.at(-1)) || chainOf(p)?.at(-1);
+    const level = last ? contentOrigin(c).y + last.y + last.h / 2 + (lane.get(p) ?? 0) : undefined;
+    if (fwd) arrives.set(p.end!, level ?? (early.parent === c ? p.start! : () => leaves(p)));
+    else arrives.set(p.start!, level ?? p.end!);
   }
   /** free room (canonical, across the layers) beside a box: to its neighbours in its layer, or its container's content edge */
   const besides = (box: StateNode) => {
@@ -1426,10 +1524,15 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
     // every port as close to where its edge arrives as the others allow (ordered by that, so the
     // edges coming in don't cross); a port nothing arrives at keeps its place as its wish
     const want = (a: Attachment) => {
-      const from = arrives.get(a);
-      return from === undefined ? a.at : typeof from === "number" ? from : from.at;
+      const v = arrives.get(a);
+      return v === undefined ? a.at : from(v);
     };
+    // the places they had, ascending, go to them in the order they arrive
+    const places = list.map((a) => a.at).sort((x, y) => x - y);
     list.sort((a, b) => want(a) - want(b) || a.key - b.key);
+    list.forEach((a, i) => {
+      a.at = places[i]!;
+    });
     if (span - 2 * inset >= (list.length - 1) * sp.edge) {
       const placed = row(
         list.map(want),
@@ -1443,23 +1546,23 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
         });
     }
     list.forEach((a) => {
-      const from = arrives.get(a);
-      if (from === undefined) return;
-      const want = typeof from === "number" ? from : from.at;
+      const v = arrives.get(a);
+      if (v === undefined) return;
+      const want = from(v);
       // still short: the port it leaves from slides within its slot to meet it
       // (in a row of label slots, within its slot; in an evenly spread row, up to its neighbours)
-      if (typeof from !== "number" && Math.abs(a.at - want) > 0.5 && boxOf.get(from)!.kind !== "history") {
-        const reach = Math.max(0, (from.slot ?? 0) - sp.edge) / (from.spread ? 1 : 2);
-        const side = attachments.get(`${boxOf.get(from)!.id}|${from.side}`)!;
-        const k = side.indexOf(from);
+      if (typeof v === "object" && Math.abs(a.at - want) > 0.5 && boxOf.get(v)!.kind !== "history") {
+        const reach = Math.max(0, (v.slot ?? 0) - sp.edge) / (v.spread ? 1 : 2);
+        const side = attachments.get(`${boxOf.get(v)!.id}|${v.side}`)!;
+        const k = side.indexOf(v);
         const own = range.get(side)!; // and on its box's side, clear of the corners
-        const lo = Math.max(from.at - reach, own.start + sp.edge, k > 0 ? side[k - 1]!.at + sp.edge : Number.NEGATIVE_INFINITY);
+        const lo = Math.max(v.at - reach, own.start + sp.edge, k > 0 ? side[k - 1]!.at + sp.edge : Number.NEGATIVE_INFINITY);
         const hi = Math.min(
-          from.at + reach,
+          v.at + reach,
           own.start + own.span - sp.edge,
           k + 1 < side.length ? side[k + 1]!.at - sp.edge : Number.POSITIVE_INFINITY,
         );
-        if (lo <= hi) from.at = Math.min(hi, Math.max(lo, a.at));
+        if (lo <= hi) v.at = Math.min(hi, Math.max(lo, a.at));
       }
     });
   }
@@ -1489,7 +1592,7 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
       const bundle = bundleOf(p);
       for (let g = Math.min(a, b); g < Math.max(a, b); g++) {
         const key = `${c.id}|${g}`;
-        if (bundle && g > a) {
+        if (bundle && g > joins(p, a)) {
           const run = bundleRuns.get(`${bundle}|${key}`) ?? bundleRuns.set(`${bundle}|${key}`, []).get(`${bundle}|${key}`)!;
           run.push(p);
           if (run.length > 1) continue;
@@ -1503,15 +1606,28 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
   }
   // order bends in a gap so parallel runs don't cross: an edge going down bends further out the
   // higher it starts; an edge going up, the lower it starts (canonical: "out" = towards the next layer)
-  const ends = (p: Pending) => {
-    const s0 = p.route === "reversed" ? p.end!.at : p.start!.at;
-    const s1 = p.route === "reversed" ? p.start!.at : p.end!.at;
+  /** where an edge comes into gap `g` and where it goes out of it (canonical y, earlier layer first):
+   *  at its ports in the gaps next to its ends (a forward edge out of a nested box where its exit
+   *  leaves its container), at its corridor's dummies in the gaps between */
+  const ends = (p: Pending, g?: number) => {
+    const c = p.container;
+    const fwd = p.route !== "reversed";
+    let s0 = fwd ? leaves(p) : p.end!.at;
+    let s1 = fwd ? p.end!.at : p.start!.at;
+    const chain = (p.route === "forward" || p.route === "reversed") && g !== undefined ? chainOf(p) : undefined;
+    if (chain?.length) {
+      const lo = layerOf(c, childOf(c, fwd ? p.from : p.to)!);
+      const at = (d: LNode) => contentOrigin(c).y + d.y + d.h / 2 + (lane.get(p) ?? 0);
+      if (g! > lo) s0 = at(chain[g! - lo - 1]!);
+      if (g! - lo < chain.length) s1 = at(chain[g! - lo]!);
+    }
     return { s0, s1 };
   };
   for (const [key, list] of channelUse) {
+    const gap = Number(key.slice(key.lastIndexOf("|") + 1));
     list.sort((p, q) => {
-      const a = ends(p);
-      const b = ends(q);
+      const a = ends(p, Number.isNaN(gap) ? undefined : gap);
+      const b = ends(q, Number.isNaN(gap) ? undefined : gap);
       const downA = a.s1 >= a.s0;
       const downB = b.s1 >= b.s0;
       if (downA !== downB) return downA ? -1 : 1;
@@ -1549,53 +1665,6 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
     return gapStart(c, g) + info.gapLabel[g]! + (i + 1) * sp.edge;
   };
 
-  // hierarchy-aware exits: leave nested boxes on one side without crossing their siblings
-  const visibleKids = (P: StateNode) => (P.kind === "parallel" ? P.children : [...P.children, ...P.history]);
-  const escapes = new Map<StateNode, number>();
-  const gutter = (P: StateNode, y: number) => {
-    const i = escapes.get(P) ?? 0;
-    escapes.set(P, i + 1);
-    const PR = R(P);
-    const top = contentOrigin(P).y - sp.padding / 2;
-    const bottom = PR.y + PR.h - sp.padding / 2;
-    return { gy: Math.abs(y - top) <= Math.abs(y - bottom) ? top : bottom, off: sp.edge * (0.6 + (i % 3) * 0.4) };
-  };
-  /** From `start` on a side of `from` (dir +1 = far, −1 = near) out through the same side of its ancestor `upTo`. */
-  const exit = (from: StateNode, upTo: StateNode, start: Point, dir: 1 | -1): Point[] => {
-    const pts = [start];
-    let cur = from;
-    let p = start;
-    while (cur !== upTo) {
-      const P = cur.parent!;
-      const PR = R(P);
-      const cr = R(cur);
-      const border = dir > 0 ? PR.x + PR.w : PR.x;
-      const blocked = visibleKids(P).some((k) => {
-        if (k === cur) return false;
-        const r = R(k);
-        const beyond = dir > 0 ? r.x >= cr.x + cr.w - 0.5 : r.x + r.w <= cr.x + 0.5;
-        return beyond && r.y - 2 < p.y && p.y < r.y + r.h + 2;
-      });
-      if (blocked) {
-        const { gy, off } = gutter(P, p.y);
-        // forward, past the labels at the start of the gap after its layer first: its own label sits there
-        const info = infos.get(P);
-        const l = info?.nodes.get(cur)?.layer;
-        const zone =
-          dir > 0 && info && l !== undefined && l < info.layers.length - 1
-            ? contentOrigin(P).x + info.layerX[l]! + info.layerW[l]! + info.gapLabel[l]! - (cr.x + cr.w)
-            : 0;
-        const xe = dir > 0 ? cr.x + cr.w + Math.max(0, zone) + off : cr.x - off;
-        pts.push({ x: xe, y: p.y }, { x: xe, y: gy });
-        p = { x: border, y: gy };
-      } else p = { x: border, y: p.y };
-      pts.push(p);
-      cur = P;
-    }
-    return pts;
-  };
-  /** Through `upTo`'s side into `end` on the same side of `to` (the reverse of an exit). */
-  const enter = (to: StateNode, upTo: StateNode, end: Point, dir: 1 | -1) => exit(to, upTo, end, dir).reverse();
   /** Horizontal run through layers lo…hi (canonical), bending in each gap's channel and passing dummies. */
   const corridor = (p: Pending, c: StateNode, lo: number, hi: number, yStart: number, yEnd: number): Point[] => {
     const info = infos.get(c)!;
@@ -1638,8 +1707,9 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
       case "forward": {
         const A = childOf(c, p.from)!;
         const B = childOf(c, p.to)!;
-        const out = exit(p.from, A, { x: S.x + S.w, y: p.start!.at }, 1);
-        const inn = enter(p.to, B, { x: T.x, y: p.end!.at }, -1);
+        const out = exit(p.from, A, { x: S.x + S.w, y: p.start!.at }, 1, next(p));
+        const last = chainOf(p)?.at(-1);
+        const inn = enter(p.to, B, { x: T.x, y: p.end!.at }, -1, last ? contentOrigin(c).y + last.y + last.h / 2 : out.at(-1)!.y);
         pts = [...out, ...corridor(p, c, layerOf(c, A), layerOf(c, B), out[out.length - 1]!.y, inn[0]!.y), ...inn];
         prefer = 0; // at the source: a label further along reads as belonging to something else
         break;
@@ -1648,7 +1718,7 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
         // laid out like a forward edge from the target to the source, then reversed
         const A = childOf(c, p.from)!;
         const B = childOf(c, p.to)!;
-        const out = exit(p.to, B, { x: T.x + T.w, y: p.end!.at }, 1);
+        const out = exit(p.to, B, { x: T.x + T.w, y: p.end!.at }, 1, cy(p.from));
         const inn = enter(p.from, A, { x: S.x, y: p.start!.at }, -1);
         pts = [...out, ...corridor(p, c, layerOf(c, B), layerOf(c, A), out[out.length - 1]!.y, inn[0]!.y), ...inn].reverse();
         prefer = 0; // (reversed) at the source too

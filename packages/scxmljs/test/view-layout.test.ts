@@ -213,6 +213,73 @@ describe("layoutChart", async () => {
       expect(across(ac.at(-1)!)).toBeCloseTo(across(ac.at(-2)!), 5);
     }
   });
+
+  // a chain of checks, each refusing into one shared final: the shape of request validation
+  const CHECKS = ["items", "address", "payment", "shipping", "coupon", "limits"];
+  const validation = () =>
+    load(`<scxml ${NS} initial="items">
+      ${CHECKS.map(
+        (id, i) => `<state id="${id}">
+          <transition event="${id}.missing" target="rejected"/>
+          <transition event="${id}.malformed" target="rejected"/>
+          ${i % 2 ? `<transition event="${id}.not.allowed" target="rejected"/>` : ""}
+          <transition event="${id}.ok" target="${CHECKS[i + 1] ?? "accepted"}"/>
+        </state>`,
+      ).join("")}
+      <final id="accepted"/><final id="rejected"/></scxml>`);
+
+  test("edges from many children into one merge into a trunk, beside a chain kept in one column", async () => {
+    const m = await validation();
+    for (const direction of ["down", "right"] as const) {
+      const l = lay(m, direction);
+      check(l);
+      const box = (id: string) => l.boxes.find((b) => b.node.id === id)!.rect;
+      const across = (r: Rect) => (direction === "down" ? r.x + r.w / 2 : r.y + r.h / 2);
+      // the chain reads straight on: every check is centred where the first is (no drift, one per layer)
+      for (const id of CHECKS) expect(across(box(id))).toBeCloseTo(across(box(CHECKS[0]!)), 0);
+      // every refusal ends at one port, and comes there from its source in at most two bends
+      const refusals = l.edges.filter((e) => e.to.id === "rejected");
+      expect(refusals).toHaveLength(15);
+      const end = refusals[0]!.points.at(-1)!;
+      for (const e of refusals) {
+        expect(e.points.at(-1)!.x).toBeCloseTo(end.x, 5);
+        expect(e.points.at(-1)!.y).toBeCloseTo(end.y, 5);
+        expect(e.points.length).toBeLessThanOrEqual(4);
+      }
+      // they share the trunk: past where they join it, every refusal runs on one line
+      const lastMile = (e: (typeof refusals)[number]) => e.points.at(-2)!;
+      for (const e of refusals.filter((e) => e.from.id !== "limits"))
+        expect(direction === "down" ? lastMile(e).x : lastMile(e).y).toBeCloseTo(direction === "down" ? end.x : end.y, 5);
+      // the trunk keeps clear of the boxes it passes
+      for (const id of CHECKS) {
+        const r = box(id);
+        expect(direction === "down" ? end.x < r.x || end.x > r.x + r.w : end.y < r.y || end.y > r.y + r.h).toBe(true);
+      }
+    }
+  });
+
+  test("down: a label sits after its source, before the next box, on no other edge's run", async () => {
+    const m = await validation();
+    const l = lay(m, "down");
+    const box = (id: string) => l.boxes.find((b) => b.node.id === id)!.rect;
+    for (const e of l.edges) {
+      if (!e.label || e.from.id === "limits") continue;
+      const i = CHECKS.indexOf(e.from.id);
+      expect(e.label.y).toBeGreaterThanOrEqual(box(e.from.id).y + box(e.from.id).h);
+      expect(e.label.y + e.label.h).toBeLessThanOrEqual(box(CHECKS[i + 1]!).y);
+      // a pill hides what runs along it: no other edge's horizontal run lies under a label
+      const label = e.label;
+      for (const o of l.edges) {
+        if (o.transition === e.transition) continue;
+        for (let k = 1; k < o.points.length; k++) {
+          const [a, b] = [o.points[k - 1]!, o.points[k]!];
+          if (Math.abs(a.y - b.y) > 0.01 || a.y <= label.y + 2 || a.y >= label.y + label.h - 2) continue;
+          const run = Math.min(Math.max(a.x, b.x), label.x + label.w) - Math.max(Math.min(a.x, b.x), label.x);
+          expect(run).toBeLessThan(6);
+        }
+      }
+    }
+  });
 });
 
 describe("layoutChart: space", () => {

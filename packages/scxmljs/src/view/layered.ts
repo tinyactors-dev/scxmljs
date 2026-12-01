@@ -46,7 +46,11 @@ const SPACING: Spacing = { node: 18, layer: 44, padding: 14, edge: 10, label: 6 
 const INITIAL_DOT = 10;
 /** how far an edge's end keeps from its box's corners */
 const INSET = 4;
-const OPTIMISE = !(globalThis as { process?: { env: Record<string, string> } }).process?.env.NO_NS;
+/** the cost of a pixel of the drawing's extent across the layers, and of a box's growth past its text */
+const EXTENT = 1;
+const GROW = 4;
+/** positions by network simplex (Brandes and Köpf alone when it cannot run) */
+const OPTIMISE = true;
 
 type NodeKind = "box" | "label" | "dummy" | "top" | "bottom";
 
@@ -765,7 +769,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
         constrain(bottomVar.get(a)!, topVar.get(b)!, Math.ceil(gap));
       }
     for (const b of boxNode.values())
-      constrain(topVar.get(b)!, bottomVar.get(b)!, Math.ceil(textCross.get(b)!), b.state!.kind === "final" ? 20 : 4);
+      constrain(topVar.get(b)!, bottomVar.get(b)!, Math.ceil(textCross.get(b)!), b.state!.kind === "final" ? 20 : GROW);
     const portVar = new Map<string, number>();
     const pull: [number, number, number][] = []; // a, b, weight
     const portLinked = new Set<string>();
@@ -804,12 +808,21 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
         if (portLinked.has(`${u.id}|${v.id}`) || portLinked.has(`${v.id}|${u.id}`)) continue;
         pull.push([topVar.get(u)!, topVar.get(v)!, 32]);
       }
+    // the drawing's extent across the layers costs a little too, so nothing spreads for nothing
+    const extent = n++;
+    for (const v of nodes) constrain(bottomVar.get(v)!, extent, isBox(v) ? 0 : Math.ceil(v.cross / 2));
     const auxStart = n;
     // every variable nothing else holds from above hangs from the root
     const held = new Uint8Array(auxStart);
     for (let k = 0; k < ev.length; k++) held[ew[k]!] = 1;
     for (let v = 1; v < auxStart; v++) if (!held[v]) constrain(0, v, 0);
     const constraints = ev.length;
+    if (EXTENT > 0) {
+      ev.push(0);
+      ew.push(extent);
+      len.push(0);
+      wt.push(EXTENT);
+    }
     for (const [a, b, w] of pull) {
       if (a === b) continue;
       const x = n++;

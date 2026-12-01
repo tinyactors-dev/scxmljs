@@ -893,10 +893,38 @@ function layoutWith(root: StateNode, opts: LayoutOptions, columns = Number.POSIT
         const gap = sep(a, b) - (isBox(a) ? a.cross / 2 : 0) - (isBox(b) ? b.cross / 2 : 0);
         constrain(bottomVar.get(a)!, topVar.get(b)!, Math.ceil(gap));
       }
+    const capVars: [number, number, number, number][] = []; // the cap's variable, top, bottom, cap
+    /** how tall a box's edges need it, on its fuller side, their lines stacked tightly */
+    const tightStack = (b: GNode) => {
+      let most = 0;
+      for (const side of [ups.get(b)!, downs.get(b)!]) {
+        if (side.length < 2) continue;
+        const sorted = [...side].sort((x, y) => x.pos - y.pos);
+        let need = 2 * INSET;
+        for (let k = 0; k + 1 < sorted.length; k++)
+          need +=
+            sep(sorted[k]!, sorted[k + 1]!) -
+            (sorted[k]!.kind === "box" ? sorted[k]!.cross / 2 : 0) -
+            (sorted[k + 1]!.kind === "box" ? sorted[k + 1]!.cross / 2 : 0);
+        most = Math.max(most, need);
+      }
+      return Math.ceil(most);
+    };
     // a box grows past its text at a price; a final keeps its size (its arrows share a point instead)
     for (const b of boxNode.values()) {
       const text = Math.ceil(textCross.get(b)!);
       constrain(topVar.get(b)!, bottomVar.get(b)!, text, b.state!.kind === "final" ? 1000 : GROW);
+      // past the height its edges need stacked tightly, a pixel costs ten times more: a box does not
+      // stretch to reach edges that went round something (those bend instead)
+      // (a box with a self loop is not capped: the loop's label sits among its edges)
+      const looped = edges.some((e) => e.loop && e.from === b.state);
+      if (b.state!.kind !== "final" && !looped) {
+        const cap = Math.max(text, tightStack(b));
+        const u = n++;
+        capVars.push([u, topVar.get(b)!, bottomVar.get(b)!, cap]);
+        constrain(u, topVar.get(b)!, -cap);
+        constrain(u, bottomVar.get(b)!, 0, GROW * 10);
+      }
     }
     const portVar = new Map<string, number>();
     const pull: [number, number, number][] = []; // a, b, weight
@@ -993,6 +1021,7 @@ function layoutWith(root: StateNode, opts: LayoutOptions, columns = Number.POSIT
       });
     }
     rank[0] = Math.min(0, ...nodes.map((v) => rank[topVar.get(v)!]!)) - 1e5;
+    for (const [u] of capVars) rank[u] = rank[0]!;
     const succ: number[][] = Array.from({ length: auxStart }, () => []);
     const indeg = new Int32Array(auxStart);
     for (let k = 0; k < constraints; k++) {
@@ -1012,6 +1041,7 @@ function layoutWith(root: StateNode, opts: LayoutOptions, columns = Number.POSIT
       }
     }
     if (done < auxStart) return false;
+    for (const [u, t, b, cap] of capVars) rank[u] = Math.min(rank[t]! + cap, rank[b]!);
     for (let x = auxStart; x < n; x++) rank[x] = Number.POSITIVE_INFINITY;
     for (let k = constraints; k < ev.length; k++) if (ev[k]! >= auxStart) rank[ev[k]!] = Math.min(rank[ev[k]!]!, rank[ew[k]!]!);
     if (!networkSimplex(n, { ev, ew, len, wt }, rank)) return false;

@@ -23,9 +23,10 @@ const lay = (
   model: Model,
   direction: Direction = "right",
   collapsed?: Set<StateNode>,
-  extra: { maxWidth?: number; portals?: boolean } = {},
+  extra: { maxWidth?: number; portals?: boolean; engine?: "nested" | "layered" } = {},
 ) =>
   layoutChart(model.root, {
+    engine: extra.engine,
     direction,
     collapsed,
     maxWidth: extra.maxWidth,
@@ -457,6 +458,29 @@ describe("layoutChart: space", () => {
     for await (const f of new Glob("*.scxml").scan(CHARTS)) {
       const m = await load(await Bun.file(CHARTS + f).text());
       for (const d of ["down", "right"] as const) check(lay(m, d, undefined, { portals: true, maxWidth: 550 }));
+    }
+  });
+});
+
+describe("layoutChart: one model (engine: layered)", () => {
+  test("every playground chart stays within its drawing, every label on its own edge", async () => {
+    const near = (c: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) =>
+      Math.hypot(
+        Math.max(Math.min(a.x, b.x), Math.min(Math.max(a.x, b.x), c.x)) - c.x,
+        Math.max(Math.min(a.y, b.y), Math.min(Math.max(a.y, b.y), c.y)) - c.y,
+      );
+    for await (const f of new Glob("*.scxml").scan(CHARTS)) {
+      const m = await load(await Bun.file(CHARTS + f).text());
+      for (const d of ["down", "right"] as const)
+        for (const portals of [false, true]) {
+          const layout = lay(m, d, undefined, { portals, engine: "layered" });
+          check(layout);
+          for (const e of layout.edges)
+            if (e.label && e.kind !== "self") {
+              const c = { x: e.label.x + e.label.w / 2, y: e.label.y + e.label.h / 2 };
+              expect(e.points.slice(1).some((b, i) => near(c, e.points[i]!, b) <= 1.5)).toBe(true);
+            }
+        }
     }
   });
 });

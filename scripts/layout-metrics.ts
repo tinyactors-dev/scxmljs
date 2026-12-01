@@ -79,6 +79,9 @@ let portals = new Set<TransitionNode>();
 /** `--max-width N`: lay out for an element that fits N px at the smallest automatic scale (a phone: ~550) */
 const maxAt = process.argv.indexOf("--max-width");
 const MAX_WIDTH = maxAt >= 0 ? Number(process.argv[maxAt + 1]) : undefined;
+/** `--engine layered`: the one-model layout while it is being built */
+const engineAt = process.argv.indexOf("--engine");
+const ENGINE = engineAt >= 0 ? (process.argv[engineAt + 1] as "nested" | "layered") : undefined;
 function measure(s: StateNode, collapsed: boolean) {
   if (s.kind === "scxml") return { w: 0, h: 0 };
   if (s.kind === "history") return { w: 26, h: 26 };
@@ -188,7 +191,7 @@ async function measureAll(): Promise<Metrics[]> {
     }
     portals = process.env.NO_PORTALS ? new Set() : portalTransitions(model.root);
     for (const direction of ["down", "right"] as const) {
-      const run = () => layoutChart(model.root, { direction, measure, labelSize, portals, maxWidth: MAX_WIDTH });
+      const run = () => layoutChart(model.root, { direction, measure, labelSize, portals, maxWidth: MAX_WIDTH, engine: ENGINE });
       let ms = Infinity;
       let layout = run();
       for (let i = 0; i < 3; i++) {

@@ -31,6 +31,7 @@
  * "down"`.
  */
 import { isCompound, type StateNode, type TransitionNode } from "../model.ts";
+import { layoutLayered } from "./layered.ts";
 
 /** Which way layers run: left to right (`right`) or top to bottom (`down`). */
 export type Direction = "right" | "down";
@@ -94,6 +95,11 @@ export interface LayoutOptions {
    * parallel regions that would sit side by side wrap into fewer columns, down to one.
    */
   maxWidth?: number;
+  /**
+   * Which layout to use while the one-model layout (`layered`) is being built: the current one
+   * lays each container out on its own (`nested`, the default). Goes once `layered` replaces it.
+   */
+  engine?: "nested" | "layered";
 }
 
 /** How a box is drawn: `region` is a child of a `<parallel>`, `collapsed` a folded container. */
@@ -278,6 +284,7 @@ interface ContainerInfo {
  * what `<scxml-view>` draws; hosts can use it to draw charts themselves.
  */
 export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
+  if (opts.engine === "layered") return layoutLayered(root, opts);
   const direction = opts.direction ?? "right";
   const down = direction === "down";
   const sp: Spacing = { ...DEFAULT_SPACING, ...opts.spacing };

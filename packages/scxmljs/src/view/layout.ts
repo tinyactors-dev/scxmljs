@@ -1043,17 +1043,37 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
   const trunkPorts = new Map<StateNode, Attachment>();
   const trunkOf = (p: Pending) => (p.to.parent === p.container ? infos.get(p.container)!.trunks.get(p.to) : undefined);
   /** where a forward edge crosses the next layer: its corridor's (or trunk's) first dummy, else its target */
-  const next = (p: Pending) => {
+  /** the corridor (dummy chain) a long edge between siblings' subtrees runs through, or none */
+  const chainOf = (p: Pending) => {
     const c = p.container;
-    const first = infos.get(c)!.chains.get(`${childOf(c, p.from)!.id}→${childOf(c, p.to)!.id}`)?.[0];
-    return first ? contentOrigin(c).y + first.y + first.h / 2 : cy(p.to);
+    const [early, late] = p.route === "reversed" ? [p.to, p.from] : [p.from, p.to];
+    return infos.get(c)!.chains.get(`${childOf(c, early)!.id}→${childOf(c, late)!.id}`);
+  };
+  /** several edges through one corridor (not a trunk, where they merge) each keep a lane of their own
+   *  across it, in document order, so none runs on another and splits off just before its arrow */
+  const lane = new Map<Pending, number>();
+  const sharing = new Map<LNode[], Pending[]>();
+  for (const p of pending) {
+    if (p.route !== "forward" && p.route !== "reversed") continue;
+    const chain = chainOf(p);
+    if (!chain?.length || (p.route === "forward" && trunkOf(p))) continue;
+    (sharing.get(chain) ?? sharing.set(chain, []).get(chain)!).push(p);
+  }
+  for (const list of sharing.values())
+    list.forEach((p, i) => {
+      lane.set(p, (i - (list.length - 1) / 2) * sp.edge);
+    });
+  /** where a forward edge crosses the next layer: its corridor's (or trunk's) first dummy, else its target */
+  const next = (p: Pending) => {
+    const first = chainOf(p)?.[0];
+    return first ? contentOrigin(p.container).y + first.y + first.h / 2 + (lane.get(p) ?? 0) : cy(p.to);
   };
   for (const p of pending) {
     switch (p.route) {
       case "forward": {
-        // ordered by where the edge goes next: the first dummy of its corridor, or its target.
-        // down, a label sits across its edge just below the port: its width is the room it needs
-        p.start = at(p.from, "far", next(p), down ? labelCanon(p.transition).h + sp.label : 0);
+        // ordered by where the edge goes next: the first dummy of its corridor, or its target. Its
+        // label sits on its edge just past the port, as wide (down) or as tall (right) as the room it needs
+        p.start = at(p.from, "far", next(p), labelCanon(p.transition).h + sp.label);
         const trunk = trunkOf(p);
         if (trunk)
           p.end = trunkPorts.get(p.to) ?? trunkPorts.set(p.to, at(p.to, "near", contentOrigin(p.container).y + trunk.at(-1)!.y)).get(p.to)!;
@@ -1095,7 +1115,7 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
     const c = p.container;
     if (early.parent !== c || late.parent !== c) continue; // nested ends may detour around siblings
     const last = (fwd && trunkOf(p)?.at(-1)) || infos.get(c)!.chains.get(`${early.id}→${late.id}`)?.at(-1);
-    arrives.set(fwd ? p.end! : p.start!, last ? contentOrigin(c).y + last.y + last.h / 2 : fwd ? p.start! : p.end!);
+    arrives.set(fwd ? p.end! : p.start!, last ? contentOrigin(c).y + last.y + last.h / 2 + (lane.get(p) ?? 0) : fwd ? p.start! : p.end!);
   }
   /** free room (canonical, across the layers) beside a box: to its neighbours in its layer, or its container's content edge */
   const besides = (box: StateNode) => {
@@ -1202,6 +1222,18 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
         if (lo <= hi) from.at = Math.min(hi, Math.max(lo, a.at));
       }
     });
+  }
+
+  // a corridor that runs at one level takes its lane from the port it arrives at (when that is within
+  // reach), so it goes in without a jog before the arrowhead
+  for (const p of pending) {
+    if (p.route !== "forward" && p.route !== "reversed") continue;
+    if (p.route === "forward" && trunkOf(p)) continue;
+    const chain = chainOf(p);
+    const arrival = p.route === "forward" ? p.end : p.start;
+    if (!chain?.length || !arrival || chain.some((d) => Math.abs(d.y - chain[0]!.y) > 0.01)) continue;
+    const off = arrival.at - (contentOrigin(p.container).y + chain[0]!.y + chain[0]!.h / 2);
+    if (Math.abs(off) <= chain[0]!.h / 2 + sp.edge) lane.set(p, off);
   }
 
   // ── 3. bend channels per gap (in order of the source port) and lanes per parallel state ──
@@ -1329,7 +1361,7 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
       const x = channelX(p, c, g);
       pts.push({ x, y });
       const next = g + 1 < hi ? chain[g - lo] : undefined;
-      y = next ? contentOrigin(c).y + next.y + next.h / 2 : yEnd;
+      y = next ? contentOrigin(c).y + next.y + next.h / 2 + (lane.get(p) ?? 0) : yEnd;
       pts.push({ x, y });
       if (next) pts.push({ x: contentOrigin(c).x + info.layerX[g + 1]! + info.layerW[g + 1]!, y });
     }

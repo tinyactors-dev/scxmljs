@@ -26,19 +26,19 @@
     ]
   },
   "view-light": {
-    "hash": "94fea0d3",
+    "hash": "1777964d",
     "recipe": "cde9b38a",
     "files": [
-      "view-light-94fea0d3.webp",
-      "view-light-94fea0d3.png"
+      "view-light-1777964d.webp",
+      "view-light-1777964d.png"
     ]
   },
   "view-dark": {
-    "hash": "2d05e1fe",
+    "hash": "0042522b",
     "recipe": "f507a262",
     "files": [
-      "view-dark-2d05e1fe.webp",
-      "view-dark-2d05e1fe.png"
+      "view-dark-0042522b.webp",
+      "view-dark-0042522b.png"
     ]
   }
 }

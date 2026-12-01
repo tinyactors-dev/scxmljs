@@ -420,6 +420,39 @@ describe("layoutChart: space", () => {
     expect(narrow.width).toBeLessThan(wide.width);
   });
 
+  test("every label sits on its own edge, and no edge steps aside a few pixels at a port", async () => {
+    const near = (c: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) => {
+      const x = Math.max(Math.min(a.x, b.x), Math.min(Math.max(a.x, b.x), c.x));
+      const y = Math.max(Math.min(a.y, b.y), Math.min(Math.max(a.y, b.y), c.y));
+      return Math.hypot(x - c.x, y - c.y);
+    };
+    const off: string[] = [];
+    const kinks: string[] = [];
+    for await (const f of new Glob("*.scxml").scan(CHARTS)) {
+      const m = await load(await Bun.file(CHARTS + f).text());
+      for (const d of ["down", "right"] as const) {
+        const layout = lay(m, d);
+        check(layout);
+        for (const e of layout.edges) {
+          const p = e.points;
+          const name = `${f} ${d} ${e.from.id}→${e.to.id}`;
+          // a self loop's label sits beside the loop
+          if (e.label && e.kind !== "self") {
+            const c = { x: e.label.x + e.label.w / 2, y: e.label.y + e.label.h / 2 };
+            if (!p.slice(1).some((b, i) => near(c, p[i]!, b) <= 1.5)) off.push(name);
+          }
+          const short = (i: number) => Math.abs(p[i + 1]!.x - p[i]!.x) + Math.abs(p[i + 1]!.y - p[i]!.y) < 12;
+          if (p.length >= 4 && (short(1) || short(p.length - 3))) kinks.push(name);
+        }
+      }
+    }
+    // two have no clear place on their line: four labelled edges leave one box's side 10px apart
+    // (fulfillment, right), and two back edges run closer than their labels are wide (down)
+    expect(off.length).toBeLessThanOrEqual(2);
+    // the kinks left are where straightening would run into another edge, label or box (24 before)
+    expect(kinks.length).toBeLessThanOrEqual(13);
+  });
+
   test("every playground chart, with portals and as for a phone, stays within its drawing", async () => {
     for await (const f of new Glob("*.scxml").scan(CHARTS)) {
       const m = await load(await Bun.file(CHARTS + f).text());

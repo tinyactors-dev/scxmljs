@@ -254,6 +254,8 @@ interface ContainerInfo {
   laneTop: number;
   /** label space reserved at the start of each gap (canonical width) */
   gapLabel: number[];
+  /** label space reserved at the end of each gap, past its channels: back edges' labels, beside their sources */
+  gapBack: number[];
   gapChannels: number[];
   /** labels that are part of the layering: the gap each sits in (after its source's layer), whose
    *  label room the layout sized for their rows; across, each centres on its port */
@@ -336,6 +338,7 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
       lanes: 0,
       laneTop: 0,
       gapLabel: [],
+      gapBack: [],
       gapChannels: [],
       labelSlots: new Map(),
       fanLabels: new Map(),
@@ -707,6 +710,7 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
     // 5a. gaps between layers: room for labels (at the source side) and bend channels
     const gapLabel = Array.from({ length: Math.max(0, layers.length - 1) }, () => 0);
     const gapChannels = Array.from({ length: Math.max(0, layers.length - 1) }, () => 0);
+    const gapBack = Array.from({ length: Math.max(0, layers.length - 1) }, () => 0);
     /** down: labels leaving a box that couldn't put them side by side stack, in rows */
     const sharedChannels = new Set<string>();
     const stack = (_g: number, from: StateNode, t: TransitionNode) => labelAlong(t) * (labelRows.get(info.nodes.get(from)!) ?? 1);
@@ -737,7 +741,12 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
           const lo = Math.min(na.layer, nb.layer);
           const hi = Math.max(na.layer, nb.layer);
           const lg = nb.layer > na.layer ? na.layer : na.layer - 1;
-          if (lg >= 0 && slotGap(t) === undefined && !fans(t)) gapLabel[lg] = Math.max(gapLabel[lg]!, stack(lg, a, t));
+          // (a back edge's at the gap's end, beside its source, so it and the labels leaving forward
+          // from the other side sit side by side, not one over the other)
+          if (lg >= 0 && slotGap(t) === undefined && !fans(t)) {
+            if (nb.layer > na.layer) gapLabel[lg] = Math.max(gapLabel[lg]!, stack(lg, a, t));
+            else gapBack[lg] = Math.max(gapBack[lg]!, stack(lg, a, t) + sp.label);
+          }
           // past where they join, the edges of a bundle (a trunk, or one box's long edges to one box)
           // share one channel
           const bundle = nb.layer <= na.layer + 1 ? undefined : info.trunks.has(b) ? `trunk ${b.id}` : `${a.id} ${drawn(target).id}`;
@@ -1178,6 +1187,7 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
       gapLabel[gap] = Math.max(gapLabel[gap]!, along);
     }
     info.gapLabel = gapLabel;
+    info.gapBack = gapBack;
     info.gapChannels = gapChannels;
     // the initial dot sits just before its target; targets in the first layer need room for it
     const initialPad = [...initialSet].some((n) => n.layer === 0) ? INITIAL_DOT + sp.edge * 1.6 : 0;
@@ -1187,7 +1197,7 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
       const w = Math.max(0, ...layers[l]!.map((n) => n.w));
       info.layerX.push(x);
       info.layerW.push(w);
-      if (l < layers.length - 1) x += w + Math.max(sp.layer, gapLabel[l]! + (gapChannels[l]! + 1) * sp.edge);
+      if (l < layers.length - 1) x += w + Math.max(sp.layer, gapLabel[l]! + (gapChannels[l]! + 1) * sp.edge + gapBack[l]!);
       else x += w;
     }
     info.canonW = x + (info.rightMargin ? (info.rightMargin + 1) * sp.edge : 0);
@@ -1248,6 +1258,7 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
   place(root, 0);
 
   const routed = routeEdges({ root, down, sp, opts, infos, abs, drawn, transitions, collapsed });
+  polish(routed.edges, boxes, routed.initials, sp);
   return contain({
     width: rootSize.w,
     height: rootSize.h,
@@ -1263,6 +1274,289 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
  * Edges routed around a container's outside, and their labels, can reach past the root's box:
  * move everything so nothing has a negative coordinate, and grow the size to hold it all.
  */
+/**
+ * The last step, on the drawn geometry. First, kinks: an edge that leaves its box, steps a few
+ * pixels across and runs on (or runs, steps and enters its box) had its port and its lane land
+ * almost level; the port slides onto the lane, so the edge is one straight run. Then, every label
+ * on its own edge: one the routing left beside its line (no room there) or away from it moves to
+ * the nearest clear place on its route, or, with none, the run it should sit on slides aside the
+ * few pixels that make one. A move is made only when it is clear: a port stays on its side (off a
+ * final's rounded ends) and apart from the others there, and nothing meets another edge, label
+ * or box that did not before.
+ */
+function polish(edges: EdgeLayout[], boxes: BoxLayout[], initials: InitialMarker[], sp: Spacing): void {
+  const SHORT = 12;
+  const SLIDE = 24;
+  type Seg = [Point, Point];
+  type Owner = EdgeLayout | InitialMarker;
+  const box = new Map(boxes.map((b) => [b.node, b]));
+  const owners: Owner[] = [...edges, ...initials];
+  const segsOf = (points: Point[]): Seg[] => points.slice(1).map((b, i) => [points[i]!, b]);
+  const len = (a: Point, b: Point) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+  const same = (a: Point, b: Point) => len(a, b) < 0.5;
+  const level = (a: Point, b: Point) => Math.abs(a.y - b.y) < 0.5;
+  const centre = (r: Rect) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+  const overlaps = (r: Rect, q: Rect, pad: number) =>
+    r.x < q.x + q.w + pad && q.x < r.x + r.w + pad && r.y < q.y + q.h + pad && q.y < r.y + r.h + pad;
+  const hits = (r: Rect, [a, b]: Seg, pad: number) =>
+    Math.max(a.x, b.x) > r.x - pad &&
+    Math.min(a.x, b.x) < r.x + r.w + pad &&
+    Math.max(a.y, b.y) > r.y - pad &&
+    Math.min(a.y, b.y) < r.y + r.h + pad;
+  const inside = (r: Rect, p: Point) => p.x > r.x + 0.5 && p.x < r.x + r.w - 0.5 && p.y > r.y + 0.5 && p.y < r.y + r.h - 0.5;
+  // a box with none drawn inside it (a region may be empty)
+  const parents = new Set(boxes.map((b) => b.node.parent));
+  const leaf = (x: BoxLayout) => !parents.has(x.node);
+  /** segment a-b goes into or through box x (not along its border) */
+  const enters = (x: BoxLayout, [a, b]: Seg) =>
+    inside(x.rect, a) !== inside(x.rect, b) || (!inside(x.rect, a) && hits(x.rect, [a, b], -0.5));
+  const near = (c: Point, [a, b]: Seg) => {
+    const x = Math.max(Math.min(a.x, b.x), Math.min(Math.max(a.x, b.x), c.x));
+    const y = Math.max(Math.min(a.y, b.y), Math.min(Math.max(a.y, b.y), c.y));
+    return Math.hypot(x - c.x, y - c.y);
+  };
+  /** two axis-aligned segments run along each other (closer than `gap`, overlapping), or cross */
+  const meets = ([a, b]: Seg, [c, d]: Seg, gap: number): boolean => {
+    const h1 = level(a, b);
+    const h2 = level(c, d);
+    if (h1 === h2) {
+      if (Math.abs(h1 ? a.y - c.y : a.x - c.x) >= gap) return false;
+      const [p1, q1, p2, q2] = h1
+        ? [Math.min(a.x, b.x), Math.max(a.x, b.x), Math.min(c.x, d.x), Math.max(c.x, d.x)]
+        : [Math.min(a.y, b.y), Math.max(a.y, b.y), Math.min(c.y, d.y), Math.max(c.y, d.y)];
+      return Math.min(q1, q2) - Math.max(p1, p2) > 0.5;
+    }
+    const [[ha, hb], [va, vb]] = h1
+      ? [
+          [a, b],
+          [c, d],
+        ]
+      : [
+          [c, d],
+          [a, b],
+        ];
+    return (
+      va.x > Math.min(ha.x, hb.x) + 0.5 &&
+      va.x < Math.max(ha.x, hb.x) - 0.5 &&
+      ha.y > Math.min(va.y, vb.y) + 0.5 &&
+      ha.y < Math.max(va.y, vb.y) - 0.5
+    );
+  };
+  /** the stretch of `b`'s side that point `p` lies on, along x or y */
+  const sideOf = (b: BoxLayout, p: Point): { along: "x" | "y"; lo: number; hi: number } | undefined => {
+    const r = b.rect;
+    const final = b.kind === "final";
+    if (Math.abs(p.x - r.x) < 0.5 || Math.abs(p.x - r.x - r.w) < 0.5) {
+      const m = final ? r.h / 4 : 4;
+      return { along: "y", lo: r.y + Math.max(m, b.header), hi: r.y + r.h - m };
+    }
+    if (Math.abs(p.y - r.y) < 0.5 || Math.abs(p.y - r.y - r.h) < 0.5) {
+      const m = final ? r.h / 2 : 4;
+      return { along: "x", lo: r.x + m, hi: r.x + r.w - m };
+    }
+    return undefined;
+  };
+  /** port `port` of box `b` may move to `moved`: on the same side, apart from every other end there */
+  const portClear = (b: BoxLayout, port: Point, moved: Point, mine: Owner[]): boolean => {
+    const side = sideOf(b, port);
+    if (!side) return false;
+    const c = side.along === "y" ? moved.y : moved.x;
+    if (c < side.lo || c > side.hi) return false;
+    for (const o of owners) {
+      if (mine.includes(o)) continue;
+      for (const q of [o.points[0]!, o.points[o.points.length - 1]!])
+        if (
+          sideOf(b, q) &&
+          len(q, moved) < sp.edge / 2 &&
+          (side.along === "y" ? Math.abs(q.x - moved.x) < 0.5 : Math.abs(q.y - moved.y) < 0.5)
+        )
+          return false;
+    }
+    return true;
+  };
+  /** segments `now` of edge `e` (and `mine`, sharing them) in place of `was`: nothing newly met */
+  const runClear = (e: EdgeLayout, mine: Owner[], now: Seg[], was: Seg[]): boolean => {
+    const gap = Math.min(4, sp.edge / 2);
+    const count = (segs: Seg[]) => {
+      let n = 0;
+      for (const o of owners) if (!mine.includes(o)) for (const s of segsOf(o.points)) for (const t of segs) if (meets(s, t, gap)) n++;
+      return n;
+    };
+    if (count(now) > count(was)) return false;
+    for (const x of boxes) {
+      if (x.node === e.from || x.node === e.to) continue;
+      // a leaf it would run into; a container whose border it did not cross before
+      for (const s of now) if (enters(x, s) && (leaf(x) || !was.some((w) => enters(x, w)))) return false;
+    }
+    for (const o of edges) {
+      if (mine.includes(o) || !o.label) continue;
+      const l = o.label;
+      if (now.some((s) => hits(l, s, 2)) && !was.some((s) => hits(l, s, 2))) return false;
+    }
+    return true;
+  };
+  /** how many other lines cross label rect `r` of edge `e`, or undefined where it may not go */
+  const labelCost = (e: EdgeLayout, r: Rect, lines: { s: Seg; o: Owner }[]): number | undefined => {
+    for (const o of edges) if (o !== e && o.label && overlaps(r, o.label, sp.label / 2)) return undefined;
+    for (const x of boxes) {
+      if (
+        leaf(x) ? overlaps(r, x.rect, sp.label / 2) : x.header > 0 && overlaps(r, { x: x.rect.x, y: x.rect.y, w: x.rect.w, h: x.header }, 0)
+      )
+        return undefined;
+    }
+    for (const q of [e.points[0]!, e.points[e.points.length - 1]!])
+      if (overlaps(r, { x: q.x, y: q.y, w: 0, h: 0 }, sp.edge)) return undefined;
+    let n = 0;
+    for (const { s, o } of lines) if (o !== e && hits(r, s, 0)) n++;
+    return n;
+  };
+  const allLines = () => owners.flatMap((o) => segsOf(o.points).map((s) => ({ s, o })));
+
+  // kinks
+  for (let pass = 0; pass < 2; pass++)
+    for (const e of edges) {
+      const p = e.points;
+      const n = p.length;
+      if (n < 4) continue;
+      if (len(p[1]!, p[2]!) < SHORT && len(p[0]!, p[1]!) >= 1) {
+        const from = box.get(e.from);
+        const d = { x: p[2]!.x - p[1]!.x, y: p[2]!.y - p[1]!.y };
+        const moved = { x: p[0]!.x + d.x, y: p[0]!.y + d.y };
+        // a trunk out of one port: the edges sharing its first three segments move together
+        const mine = edges.filter((o) => o.points.length >= 4 && [0, 1, 2, 3].every((i) => same(o.points[i]!, p[i]!)));
+        // a label on the run that moves goes with it
+        const label =
+          e.label && near(centre(e.label), [p[0]!, p[1]!]) <= 1 && near(centre(e.label), [p[2]!, p[3]!]) > 1
+            ? { ...e.label, x: e.label.x + d.x, y: e.label.y + d.y }
+            : undefined;
+        if (
+          from &&
+          (!label || mine.length === 1) &&
+          portClear(from, p[0]!, moved, mine) &&
+          runClear(e, mine, [[moved, p[3]!]], segsOf(p.slice(0, 4))) &&
+          (!label || labelFits(e, label))
+        ) {
+          for (const o of mine) o.points = [{ ...moved }, ...o.points.slice(3)];
+          if (label) e.label = label;
+          continue;
+        }
+      }
+      if (len(p[n - 3]!, p[n - 2]!) < SHORT && len(p[n - 2]!, p[n - 1]!) >= 1) {
+        const to = box.get(e.to);
+        const d = { x: p[n - 3]!.x - p[n - 2]!.x, y: p[n - 3]!.y - p[n - 2]!.y };
+        const moved = { x: p[n - 1]!.x + d.x, y: p[n - 1]!.y + d.y };
+        // a trunk into one port: the edges sharing its last three segments move together
+        const mine = edges.filter((o) => {
+          const m = o.points.length;
+          return m >= 4 && [1, 2, 3].every((i) => same(o.points[m - i]!, p[n - i]!));
+        });
+        const start = mine.reduce(
+          (q, o) => {
+            const r = o.points[o.points.length - 4]!;
+            return len(r, moved) < len(q, moved) ? r : q;
+          },
+          p[n - 4]!,
+        );
+        const label =
+          e.label && near(centre(e.label), [p[n - 2]!, p[n - 1]!]) <= 1 && near(centre(e.label), [p[n - 4]!, p[n - 3]!]) > 1
+            ? { ...e.label, x: e.label.x + d.x, y: e.label.y + d.y }
+            : undefined;
+        if (
+          to &&
+          (!label || mine.length === 1) &&
+          portClear(to, p[n - 1]!, moved, mine) &&
+          runClear(
+            e,
+            mine,
+            [[start, moved]],
+            mine.flatMap((o) => segsOf(o.points.slice(-4))),
+          ) &&
+          (!label || labelFits(e, label))
+        ) {
+          for (const o of mine) o.points = [...o.points.slice(0, o.points.length - 3), { ...moved }];
+          if (label) e.label = label;
+        }
+      }
+    }
+  /** a label moved with its run: crossed by no more lines than where it was */
+  function labelFits(e: EdgeLayout, r: Rect): boolean {
+    const lines = allLines();
+    const now = labelCost(e, r, lines);
+    return now !== undefined && now <= (labelCost(e, e.label!, lines) ?? Infinity);
+  }
+
+  // labels onto their own edges
+  const onRoute = (e: EdgeLayout, r: Rect) => segsOf(e.points).some((s) => near(centre(r), s) <= 1.5);
+  /** the clearest place for `e`'s label on segment `s`, nearest `want`, at most `limit` lines across it */
+  const spotOn = (e: EdgeLayout, s: Seg, want: Point, limit: number, lines: { s: Seg; o: Owner }[]) => {
+    const l = e.label!;
+    const [a, b] = s;
+    const steps = Math.max(1, Math.ceil(len(a, b) / 4));
+    let best: { r: Rect; n: number; d: number } | undefined;
+    for (let k = 0; k <= steps; k++) {
+      const c = { x: a.x + ((b.x - a.x) * k) / steps, y: a.y + ((b.y - a.y) * k) / steps };
+      const r = { x: c.x - l.w / 2, y: c.y - l.h / 2, w: l.w, h: l.h };
+      const n = labelCost(e, r, lines);
+      if (n === undefined || n > limit) continue;
+      const d = Math.hypot(c.x - want.x, c.y - want.y);
+      if (!best || n < best.n || (n === best.n && d < best.d)) best = { r, n, d };
+    }
+    return best;
+  };
+  for (const e of edges) {
+    const l = e.label;
+    if (!l || onRoute(e, l)) continue;
+    const lines = allLines();
+    const limit = labelCost(e, l, lines) ?? Infinity;
+    const want = centre(l);
+    let best: { r: Rect; n: number; d: number } | undefined;
+    for (const s of segsOf(e.points)) {
+      const spot = spotOn(e, s, want, limit, lines);
+      if (spot && (!best || spot.n < best.n || (spot.n === best.n && spot.d < best.d))) best = spot;
+    }
+    if (best) {
+      e.label = best.r;
+      continue;
+    }
+    // no room on its line: slide one of its runs aside, as little as makes room
+    const p = e.points;
+    slide: for (let shift = 1; shift <= SLIDE; shift++)
+      for (const sign of [1, -1]) {
+        for (let i = 0; i + 1 < p.length; i++) {
+          const a = p[i]!;
+          const b = p[i + 1]!;
+          if (len(a, b) < l.w / 2) continue;
+          const d = level(a, b) ? { x: 0, y: sign * shift } : { x: sign * shift, y: 0 };
+          const q = p.map((pt, j) => (j === i || j === i + 1 ? { x: pt.x + d.x, y: pt.y + d.y } : pt));
+          // the runs either side change length only: never turn back
+          const turnsBack = (j: number) => {
+            if (j < 0 || j + 1 >= p.length) return false;
+            const before = { x: p[j + 1]!.x - p[j]!.x, y: p[j + 1]!.y - p[j]!.y };
+            const after = { x: q[j + 1]!.x - q[j]!.x, y: q[j + 1]!.y - q[j]!.y };
+            return before.x * after.x + before.y * after.y < 0;
+          };
+          if (turnsBack(i - 1) || turnsBack(i + 1)) continue;
+          if (i === 0 && !(box.get(e.from) && portClear(box.get(e.from)!, p[0]!, q[0]!, [e]))) continue;
+          if (i + 1 === p.length - 1 && !(box.get(e.to) && portClear(box.get(e.to)!, p[i + 1]!, q[i + 1]!, [e]))) continue;
+          const lo = Math.max(0, i - 1);
+          const hi = Math.min(p.length - 1, i + 2);
+          if (!runClear(e, [e], segsOf(q.slice(lo, hi + 1)), segsOf(p.slice(lo, hi + 1)))) continue;
+          const spot = spotOn(
+            e,
+            [q[i]!, q[i + 1]!],
+            want,
+            limit,
+            lines.filter((x) => x.o !== e),
+          );
+          if (!spot) continue;
+          e.points = q.filter((pt, j) => j === 0 || !same(pt, q[j - 1]!));
+          e.label = spot.r;
+          break slide;
+        }
+      }
+  }
+}
+
 function contain(layout: ChartLayout): ChartLayout {
   const xs: number[] = [0];
   const ys: number[] = [0];

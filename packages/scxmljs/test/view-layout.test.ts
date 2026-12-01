@@ -235,8 +235,13 @@ describe("layoutChart", async () => {
       check(l);
       const box = (id: string) => l.boxes.find((b) => b.node.id === id)!.rect;
       const across = (r: Rect) => (direction === "down" ? r.x + r.w / 2 : r.y + r.h / 2);
-      // the chain reads straight on: every check is centred where the first is (no drift, one per layer)
-      for (const id of CHECKS) expect(across(box(id))).toBeCloseTo(across(box(CHECKS[0]!)), 0);
+      // the chain reads straight on: every step to the next check is one straight line, and the
+      // checks stay in one column (no drift: each within a box's width of the first)
+      CHECKS.forEach((id, i) => {
+        const step = l.edges.find((e) => e.from.id === id && e.to.id === (CHECKS[i + 1] ?? "accepted"))!;
+        expect(step.points).toHaveLength(2);
+        expect(Math.abs(across(box(id)) - across(box(CHECKS[0]!)))).toBeLessThan(direction === "down" ? box(id).w / 2 : box(id).h);
+      });
       // every refusal ends at one port, and comes there from its source in at most two bends
       const refusals = l.edges.filter((e) => e.to.id === "rejected");
       expect(refusals).toHaveLength(15);
@@ -255,6 +260,28 @@ describe("layoutChart", async () => {
         const r = box(id);
         expect(direction === "down" ? end.x < r.x || end.x > r.x + r.w : end.y < r.y || end.y > r.y + r.h).toBe(true);
       }
+    }
+  });
+
+  test("a check that refuses in many ways still steps straight on to the next one", async () => {
+    // its box grows to hold every refusal's label; the next state lines up with the port it leaves from
+    const reasons = ["missing", "malformed", "expired", "revoked", "not.allowed", "too.large"];
+    const m = await load(`<scxml ${NS} initial="card">
+      <state id="cart"><transition event="cart.ok" target="card"/></state>
+      <state id="card">${reasons.map((r) => `<transition event="card.${r}" target="declined"/>`).join("")}
+        <transition event="card.ok" target="capture"/></state>
+      <state id="capture"><transition event="capture.ok" target="paid"/><transition event="capture.failed" target="declined"/></state>
+      <state id="paid"><transition event="receipt.sent" target="done"/><transition event="receipt.bounced" target="declined"/></state>
+      <final id="done"/><final id="declined"/></scxml>`);
+    for (const direction of ["down", "right"] as const) {
+      const l = lay(m, direction);
+      check(l);
+      for (const [from, to] of [
+        ["card", "capture"],
+        ["capture", "paid"],
+        ["paid", "done"],
+      ])
+        expect(l.edges.find((e) => e.from.id === from && e.to.id === to)!.points).toHaveLength(2);
     }
   });
 

@@ -510,7 +510,8 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
       const chain: LNode[] = [];
       let prev = e.from;
       for (let l = e.from.layer + 1; l < e.to.layer; l++) {
-        const d = mk("dummy", 0, sp.edge * Math.min(3, e.weight));
+        // one line across: the edges between one pair of boxes run as a bundle
+        const d = mk("dummy", 0, sp.edge);
         d.layer = l;
         layers[l]!.push(d);
         chain.push(d);
@@ -606,7 +607,16 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
       const a = info.nodes.get(from)!;
       const l = opts.labelSize(t);
       for (const target of t.targets) {
-        if (!within(target, c) || target === c) continue;
+        if (!within(target, c) || target === c) {
+          // out of this container: through the far side too (its label at the port), as far as this
+          // layout can tell (the container's own layout decides which way it goes on)
+          const room = target === c ? sp.edge : (down ? l.w : l.h) + sp.label;
+          outgoing.set(a, (outgoing.get(a) ?? 0) + room);
+          widest.set(a, Math.max(widest.get(a) ?? 0, room));
+          ports.set(a, (ports.get(a) ?? 0) + 1);
+          if (target !== c && l.w > 0 && l.h > 0) labels.set(a, (labels.get(a) ?? 0) + 1);
+          continue;
+        }
         const b = childOf(c, drawn(target));
         // forward edges and self loops each take a port slot as wide as their label on the far side
         const loop = b === from && selfLoop(t, target);
@@ -643,7 +653,12 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
       if (!within(t.source, c) || t.source === c) continue;
       const a = childOf(c, drawn(t.source));
       for (const target of t.targets) {
-        if (!within(target, c) || target === c) continue;
+        if (!within(target, c) || target === c) {
+          // out of this container: its label sits at the port, in the gap after its source
+          const na = a && info.nodes.get(a);
+          if (na && target !== c && na.layer < layers.length - 1) gapLabel[na.layer] = Math.max(gapLabel[na.layer]!, stack(na.layer, a, t));
+          continue;
+        }
         const b = childOf(c, drawn(target));
         if (!a || !b) continue;
         const na = info.nodes.get(a)!;
@@ -661,12 +676,14 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
           const hi = Math.max(na.layer, nb.layer);
           const lg = nb.layer > na.layer ? na.layer : na.layer - 1;
           if (lg >= 0) gapLabel[lg] = Math.max(gapLabel[lg]!, stack(lg, a, t));
-          const trunk = nb.layer > na.layer ? info.trunks.get(b) : undefined;
+          // past where they join, the edges of a bundle (a trunk, or one box's long edges to one box)
+          // share one channel
+          const bundle =
+            nb.layer <= na.layer + 1 ? undefined : info.trunks.has(b) ? `trunk ${b.id}` : `${drawn(t.source).id} ${drawn(target).id}`;
           for (let l = lo; l < hi; l++) {
-            // past where it joins, a trunk's edges share one channel
-            if (trunk && l > na.layer) {
-              if (sharedChannels.has(`${b.id}|${l}`)) continue;
-              sharedChannels.add(`${b.id}|${l}`);
+            if (bundle && l > na.layer) {
+              if (sharedChannels.has(`${bundle}|${l}`)) continue;
+              sharedChannels.add(`${bundle}|${l}`);
             }
             gapChannels[l]!++;
           }
@@ -701,101 +718,239 @@ export function layoutChart(root: StateNode, opts: LayoutOptions): ChartLayout {
       }
     }
     const gapAfter = (n: LNode) => (n.kind === "dummy" ? sp.edge : sp.node);
+    /** across the layers, between neighbours: boxes keep a node's gap, a line passes an edge's away */
+    const gap = (a: LNode, b: LNode) => (a.kind === "dummy" || b.kind === "dummy" ? sp.edge : sp.node);
     /** Move nodes to their desired spots where possible, keeping their order and never overlapping. */
     const settle = (layer: LNode[], desired: Map<LNode, number>) => {
-      let prevEnd = Number.NEGATIVE_INFINITY;
+      let prev: LNode | undefined;
       for (const n of layer) {
-        n.y = Math.max(desired.get(n) ?? n.y, prevEnd);
-        prevEnd = n.y + n.h + gapAfter(n);
+        n.y = Math.max(desired.get(n) ?? n.y, prev ? prev.y + prev.h + gap(prev, n) : Number.NEGATIVE_INFINITY);
+        prev = n;
       }
     };
     const center = (n: LNode) => n.y + n.h / 2;
     // a trunk keeps out of the alignment: it would pull every state it collects towards itself (a
     // chain drifting sideways, one state per layer); it is placed beside them afterwards
     const inTrunk = new Set([...info.trunks.values()].flat());
-    const aligned = layers.map((layer) => layer.filter((n) => !inTrunk.has(n)));
-    for (const layer of aligned) {
-      let y = 0;
-      for (const n of layer) {
-        n.y = y;
-        y += n.h + gapAfter(n);
-      }
-    }
-    for (let pass = 0; pass < 4; pass++) {
-      const forward = pass % 2 === 0;
-      const range = forward
-        ? layers.map((_, i) => i).slice(1)
-        : layers
-            .map((_, i) => i)
-            .slice(0, -1)
-            .reverse();
-      for (const l of range) {
-        const desired = new Map<LNode, number>();
-        for (const n of aligned[l]!) {
-          const ns = ((forward ? up.get(n) : dn.get(n)) ?? []).filter((s) => !inTrunk.has(forward ? s.from : s.to));
-          if (!ns.length) continue;
-          let sum = 0;
-          let w = 0;
-          for (const s of ns) {
-            sum += center(forward ? s.from : s.to) * s.weight;
-            w += s.weight;
+
+    // Where an edge leaves a box: the router's ports, worked out the same way (its far side's
+    // edges, ordered by where each goes next, in slots as wide as their labels, each as close to
+    // where it goes as the others allow), so the alignment lines a state up with the port its edge
+    // really leaves from, not with the middle of a box that sends several edges
+    const portModel = (n: LNode): Map<LEdge, number> => {
+      const out = new Map<LEdge, number>();
+      const state = n.state;
+      if (n.kind !== "state" || !state) return out;
+      // the side ports sit on: a container's leaves its header band clear (running right)
+      const header = !down ? (infos.get(state)?.header ?? 0) : 0;
+      const start = n.y + header;
+      const span = n.h - header;
+      const entries: { want: number; room: number; loop: boolean; seg?: LEdge }[] = [];
+      for (const t of transitions) {
+        if (drawn(t.source) !== state) continue;
+        const l = opts.labelSize(t);
+        const room = (down ? l.w : l.h) + sp.label;
+        for (const target of t.targets) {
+          if (!within(target, c) || target === c) {
+            entries.push({ want: center(n), room, loop: false }); // routed further out: its way is unknown here
+            continue;
           }
-          desired.set(n, sum / w - n.h / 2);
+          const b = childOf(c, drawn(target))!;
+          const nb = info.nodes.get(b)!;
+          if (b === state) {
+            if (selfLoop(t, target)) entries.push({ want: center(n), room: room + sp.edge, loop: true });
+            continue;
+          }
+          if (nb.layer < n.layer) continue; // leaves backwards, from the near side
+          const first = nb.layer > n.layer ? (info.chains.get(`${state.id}→${b.id}`)?.[0] ?? nb) : nb;
+          const seg = nb.layer > n.layer ? dn.get(n)?.find((e) => e.to === first) : undefined;
+          entries.push({ want: center(first), room, loop: false, seg });
         }
-        settle(aligned[l]!, desired);
       }
-    }
-    // long-edge corridors run straight, level with their target (no bend going in) or else their
-    // source, when that passes clear of every box and every straight corridor in the layers between;
-    // otherwise their dummies lie on the line between the chain's ends
-    const straight: LNode[] = [];
-    const clear = (chain: LNode[], y: number) =>
-      chain.every((d) =>
-        layers[d.layer]!.every(
-          (n) => (n.kind === "dummy" && !straight.includes(n)) || n.y + n.h + sp.edge <= y - d.h / 2 || n.y - sp.edge >= y + d.h / 2,
-        ),
-      );
-    for (const [key, chain] of info.chains) {
-      if (chain.some((d) => inTrunk.has(d))) continue;
-      const [fromId, toId] = key.split("→");
-      const from = stateNodes.find((n) => n.state?.id === fromId);
-      const to = stateNodes.find((n) => n.state?.id === toId);
-      if (!from || !to) continue;
-      const y0 = center(from);
-      const y1 = center(to);
-      const level = [y1, y0].find((y) => clear(chain, y));
-      chain.forEach((d, i) => {
-        const f = (i + 1) / (chain.length + 1);
-        d.y = (level ?? y0 + (y1 - y0) * f) - d.h / 2;
+      if (!entries.some((e) => e.seg)) return out;
+      entries.sort((x, y) => x.want - y.want);
+      const rooms = entries.map((e) => Math.max(e.room, sp.edge));
+      const total = rooms.reduce((x, y) => x + y, 0);
+      let at: number[];
+      if (rooms.some((r) => r > sp.edge) && total <= span) {
+        // room beside the box for its labels: to its neighbours in the layer, or the content's edge
+        const all = layers.flat();
+        let lo = Math.min(...all.map((m) => m.y));
+        let hi = Math.max(...all.map((m) => m.y + m.h));
+        for (const m of layers[n.layer]!) {
+          if (m === n || m.kind !== "state") continue;
+          if (m.y + m.h <= n.y) lo = Math.max(lo, m.y + m.h + sp.label);
+          else if (m.y >= n.y + n.h) hi = Math.min(hi, m.y - sp.label);
+        }
+        const before = a0(n.y - lo);
+        const after = a0(hi - (n.y + n.h));
+        at =
+          row(
+            entries.map((e) => e.want),
+            rooms.map((w, i) => (i ? (rooms[i - 1]! + w) / 2 : 0)),
+            start + Math.max(sp.edge, rooms[0]! / 2 - (entries[0]!.loop ? 0 : before)),
+            start + span - Math.max(sp.edge, rooms.at(-1)! / 2 - (entries.at(-1)!.loop ? 0 : after)),
+          ) ?? centred(rooms, start, span);
+      } else at = entries.map((_, i) => start + (span * (i + 1)) / (entries.length + 1));
+      const sum = new Map<LEdge, [number, number]>();
+      entries.forEach((e, i) => {
+        if (!e.seg) return;
+        const [s0, k] = sum.get(e.seg) ?? [0, 0];
+        sum.set(e.seg, [s0 + at[i]!, k + 1]);
       });
-      if (level !== undefined) straight.push(...chain);
-    }
-    // a trunk runs straight beside everything in the layers it passes (on the side nearer its
-    // target, level with the target when that is already clear of them), and the target moves to
-    // meet it, so the merged edges go in without a bend
-    for (const [to, trunk] of info.trunks) {
-      const target = info.nodes.get(to)!;
-      const others = trunk.flatMap((d) => layers[d.layer]!.filter((n) => !inTrunk.has(n)));
-      // a box's labels may reach past its sides (their ports sit where their edges go)
-      const reach = (n: LNode) => (widest.get(n) ?? 0) / 2;
-      const lo = Math.min(...others.map((n) => n.y - reach(n))) - sp.node;
-      const hi = Math.max(...others.map((n) => n.y + n.h + reach(n))) + sp.node;
-      const want = center(target);
-      const half = sp.edge / 2; // a trunk's dummies are one edge spacing across
-      const y = !others.length || want <= lo - half || want >= hi + half ? want : want - lo <= hi - want ? lo - half : hi + half;
-      for (const d of trunk) d.y = y - d.h / 2;
-      target.y = y - target.h / 2;
-    }
-    const trunkTargets = new Set([...info.trunks.keys()].map((k) => info.nodes.get(k)!));
-    for (const layer of layers) {
-      if (!layer.some((n) => n.kind === "dummy" || trunkTargets.has(n))) continue;
-      const desired = new Map(layer.map((n) => [n, n.y] as const));
-      // keep the layer's order consistent with the new positions, then resolve overlaps
-      layer.sort((p, q) => p.y + p.h / 2 - (q.y + q.h / 2) || p.order - q.order);
-      layer.forEach((n, i) => {
-        n.order = i;
-      });
-      settle(layer, desired);
+      for (const [seg, [s0, k]] of sum) out.set(seg, s0 / k);
+      return out;
+    };
+    const portOf = (s: LEdge) => portModel(s.from).get(s) ?? center(s.from);
+
+    for (let round = 0; round < 2; round++) {
+      const aligned = layers.map((layer) => layer.filter((n) => !inTrunk.has(n)));
+      if (round === 0)
+        for (const layer of aligned) {
+          let y = 0;
+          for (const n of layer) {
+            n.y = y;
+            y += n.h + gapAfter(n);
+          }
+        }
+      for (let pass = 0; pass < 4; pass++) {
+        const forward = pass % 2 === 0;
+        const range = forward
+          ? layers.map((_, i) => i).slice(1)
+          : layers
+              .map((_, i) => i)
+              .slice(0, -1)
+              .reverse();
+        for (const l of range) {
+          const desired = new Map<LNode, number>();
+          for (const n of aligned[l]!) {
+            const ns = ((forward ? up.get(n) : dn.get(n)) ?? []).filter((s) => !inTrunk.has(forward ? s.from : s.to));
+            if (!ns.length) continue;
+            let sum = 0;
+            let w = 0;
+            for (const s of ns) {
+              sum += center(forward ? s.from : s.to) * s.weight;
+              w += s.weight;
+            }
+            desired.set(n, sum / w - n.h / 2);
+          }
+          settle(aligned[l]!, desired);
+        }
+      }
+      // long-edge corridors run straight, at the level that costs the fewest bends: one inside the
+      // reach of both ends' ports needs none, one inside either's reach one, any other two (nearest the
+      // ends first). It must pass clear of every box and every straight corridor in the layers between;
+      // when no level does, the dummies lie on the line between the chain's ends
+      const straight = new Set<LNode>();
+      const clear = (chain: LNode[], y: number) =>
+        chain.every((d) =>
+          layers[d.layer]!.every(
+            (n) =>
+              (n.kind === "dummy" && !straight.has(n)) || n.y + n.h + sp.edge <= y - d.h / 2 + 0.01 || n.y - sp.edge >= y + d.h / 2 - 0.01,
+          ),
+        );
+      /** where a box's ports can be: its side, clear of its corners */
+      const reach = (n: LNode) => [n.y + sp.edge, n.y + n.h - sp.edge] as const;
+      for (const [key, chain] of info.chains) {
+        if (chain.some((d) => inTrunk.has(d))) continue;
+        const [fromId, toId] = key.split("→");
+        const from = stateNodes.find((n) => n.state?.id === fromId);
+        const to = stateNodes.find((n) => n.state?.id === toId);
+        if (!from || !to) continue;
+        const y0 = center(from);
+        const y1 = center(to);
+        const h = chain[0]!.h;
+        const [f0, f1] = reach(from);
+        const [t0, t1] = reach(to);
+        const candidates = [y1, y0, Math.max(f0, t0), Math.min(f1, t1), f0, f1, t0, t1];
+        for (const d of chain)
+          for (const n of layers[d.layer]!)
+            if (n.kind !== "dummy" || straight.has(n)) candidates.push(n.y - sp.edge - h / 2, n.y + n.h + sp.edge + h / 2);
+        const bends = (y: number) => Number(y < f0 || y > f1) + Number(y < t0 || y > t1);
+        const cost = (y: number) => bends(y) * 1e6 + Math.abs(y - y0) + Math.abs(y - y1);
+        let level: number | undefined;
+        for (const y of candidates) if (clear(chain, y) && (level === undefined || cost(y) < cost(level))) level = y;
+        chain.forEach((d, i) => {
+          const f = (i + 1) / (chain.length + 1);
+          d.y = (level ?? y0 + (y1 - y0) * f) - d.h / 2;
+        });
+        if (level !== undefined) for (const d of chain) straight.add(d);
+      }
+      // a trunk runs straight beside everything in the layers it passes (on the side nearer its
+      // target, level with the target when that is already clear of them), and the target moves to
+      // meet it, so the merged edges go in without a bend
+      for (const [to, trunk] of info.trunks) {
+        const target = info.nodes.get(to)!;
+        const others = trunk.flatMap((d) => layers[d.layer]!.filter((n) => !inTrunk.has(n)));
+        // a box's labels may reach past its sides (their ports sit where their edges go)
+        const reach = (n: LNode) => (widest.get(n) ?? 0) / 2;
+        const lo = Math.min(...others.map((n) => n.y - reach(n))) - sp.node;
+        const hi = Math.max(...others.map((n) => n.y + n.h + reach(n))) + sp.node;
+        const want = center(target);
+        const half = sp.edge / 2; // a trunk's dummies are one edge spacing across
+        const y = !others.length || want <= lo - half || want >= hi + half ? want : want - lo <= hi - want ? lo - half : hi + half;
+        for (const d of trunk) d.y = y - d.h / 2;
+        target.y = y - target.h / 2;
+      }
+      const trunkTargets = new Set([...info.trunks.keys()].map((k) => info.nodes.get(k)!));
+      for (const layer of layers) {
+        if (!layer.some((n) => n.kind === "dummy" || trunkTargets.has(n))) continue;
+        const desired = new Map(layer.map((n) => [n, n.y] as const));
+        // keep the layer's order consistent with the new positions, then resolve overlaps
+        layer.sort((p, q) => p.y + p.h / 2 - (q.y + q.h / 2) || p.order - q.order);
+        layer.forEach((n, i) => {
+          n.order = i;
+        });
+        settle(layer, desired);
+      }
+      // straighten, top down: a state moves so the port of its heaviest edge from the layer before
+      // (a corridor's last dummy too, so the corridor goes straight in) faces it, as far as the room
+      // between its neighbours allows; nothing else moves, so trunks and straight corridors stay
+      for (let l = 1; l < layers.length; l++) {
+        const layer = layers[l]!;
+        layer.forEach((n, i) => {
+          if (n.kind !== "state" || trunkTargets.has(n)) return;
+          const ins = (up.get(n) ?? []).filter((e) => !inTrunk.has(e.from));
+          if (!ins.length) return;
+          // the heaviest; then a direct edge over a corridor's end (a corridor can still pick a level
+          // that goes straight in); then the one asking the smallest move
+          const move = (e: LEdge) => {
+            const at = portOf(e);
+            return Math.max(0, n.y + sp.edge - at, at - (n.y + n.h - sp.edge));
+          };
+          const rank = (e: LEdge) => [e.weight, e.from.kind === "state" ? 1 : 0, -move(e)] as const;
+          const better = (a: LEdge, b: LEdge) => {
+            const [x, y] = [rank(a), rank(b)];
+            return x[0] !== y[0] ? x[0] > y[0] : x[1] !== y[1] ? x[1] > y[1] : x[2] > y[2];
+          };
+          const partner = ins.reduce((best, e) => (better(e, best) ? e : best));
+          // the least move that puts that port where its arrival can meet it: on this box's near side,
+          // clear of the corners (a straight edge needs no more, and a column of wide boxes stays one)
+          const port = portOf(partner);
+          const want = Math.min(port - sp.edge, Math.max(port - n.h + sp.edge, n.y));
+          const prev = layer[i - 1];
+          const lo = prev ? prev.y + prev.h + gap(prev, n) : Number.NEGATIVE_INFINITY;
+          // it may push the states after it that are still to come (they straighten in their turn), up
+          // to the first line or trunk target, which stay
+          let hi = Number.POSITIVE_INFINITY;
+          let room = n.h;
+          for (let j = i + 1; j < layer.length; j++) {
+            const m = layer[j]!;
+            room += gap(layer[j - 1]!, m);
+            if (m.kind !== "state" || trunkTargets.has(m)) {
+              hi = m.y - room;
+              break;
+            }
+            room += m.h;
+          }
+          if (lo > hi) return;
+          n.y = Math.min(hi, Math.max(lo, want));
+          for (let j = i + 1; j < layer.length; j++) {
+            const [a, b] = [layer[j - 1]!, layer[j]!];
+            b.y = Math.max(b.y, a.y + a.h + gap(a, b));
+          }
+        });
+      }
     }
     const minY = Math.min(...layers.flat().map((n) => n.y));
     for (const n of layers.flat()) n.y -= minY;
@@ -1039,30 +1194,41 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
   };
   const cy = (s: StateNode) => R(s).y + R(s).h / 2;
   const cx = (s: StateNode) => R(s).x + R(s).w / 2;
-  /** the one port where the edges merged into a trunk arrive */
-  const trunkPorts = new Map<StateNode, Attachment>();
   const trunkOf = (p: Pending) => (p.to.parent === p.container ? infos.get(p.container)!.trunks.get(p.to) : undefined);
-  /** where a forward edge crosses the next layer: its corridor's (or trunk's) first dummy, else its target */
   /** the corridor (dummy chain) a long edge between siblings' subtrees runs through, or none */
   const chainOf = (p: Pending) => {
     const c = p.container;
     const [early, late] = p.route === "reversed" ? [p.to, p.from] : [p.from, p.to];
     return infos.get(c)!.chains.get(`${childOf(c, early)!.id}→${childOf(c, late)!.id}`);
   };
-  /** several edges through one corridor (not a trunk, where they merge) each keep a lane of their own
-   *  across it, in document order, so none runs on another and splits off just before its arrow */
+  /**
+   * Long forward edges that merge: into a trunk (from many children into one), or from one box to
+   * one box through a corridor (a check's several refusals). Past where they join they run as one
+   * line, in one channel per gap, and arrive at one port; each still leaves from a port of its own.
+   */
+  const bundleOf = (p: Pending): string | undefined => {
+    if (p.route !== "forward") return undefined;
+    if (trunkOf(p)) return `trunk ${p.to.id}`;
+    return chainOf(p)?.length ? `${p.from.id} ${p.to.id}` : undefined;
+  };
+  const bundlePorts = new Map<string, Attachment>();
+  /** edges through one corridor that don't merge (a bundle, and a back edge the other way) each keep
+   *  a lane of their own across it, so none runs on another and splits off just before its arrow */
   const lane = new Map<Pending, number>();
-  const sharing = new Map<LNode[], Pending[]>();
+  const sharing = new Map<LNode[], string[]>();
+  const laneKey = (p: Pending) => bundleOf(p) ?? `edge ${pending.indexOf(p)}`;
   for (const p of pending) {
     if (p.route !== "forward" && p.route !== "reversed") continue;
     const chain = chainOf(p);
-    if (!chain?.length || (p.route === "forward" && trunkOf(p))) continue;
-    (sharing.get(chain) ?? sharing.set(chain, []).get(chain)!).push(p);
+    if (!chain?.length || trunkOf(p)) continue;
+    const keys = sharing.get(chain) ?? sharing.set(chain, []).get(chain)!;
+    if (!keys.includes(laneKey(p))) keys.push(laneKey(p));
   }
-  for (const list of sharing.values())
-    list.forEach((p, i) => {
-      lane.set(p, (i - (list.length - 1) / 2) * sp.edge);
-    });
+  for (const p of pending) {
+    const chain = (p.route === "forward" || p.route === "reversed") && !trunkOf(p) ? chainOf(p) : undefined;
+    const keys = chain && sharing.get(chain);
+    if (keys) lane.set(p, (keys.indexOf(laneKey(p)) - (keys.length - 1) / 2) * sp.edge);
+  }
   /** where a forward edge crosses the next layer: its corridor's (or trunk's) first dummy, else its target */
   const next = (p: Pending) => {
     const first = chainOf(p)?.[0];
@@ -1074,10 +1240,11 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
         // ordered by where the edge goes next: the first dummy of its corridor, or its target. Its
         // label sits on its edge just past the port, as wide (down) or as tall (right) as the room it needs
         p.start = at(p.from, "far", next(p), labelCanon(p.transition).h + sp.label);
-        const trunk = trunkOf(p);
-        if (trunk)
-          p.end = trunkPorts.get(p.to) ?? trunkPorts.set(p.to, at(p.to, "near", contentOrigin(p.container).y + trunk.at(-1)!.y)).get(p.to)!;
-        else p.end = at(p.to, "near", cy(p.from));
+        const bundle = bundleOf(p);
+        if (bundle) {
+          const last = (trunkOf(p) ?? chainOf(p)!).at(-1)!;
+          p.end = bundlePorts.get(bundle) ?? bundlePorts.set(bundle, at(p.to, "near", contentOrigin(p.container).y + last.y)).get(bundle)!;
+        } else p.end = at(p.to, "near", cy(p.from));
         break;
       }
       case "reversed":
@@ -1163,12 +1330,13 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
       const lo = start + Math.max(sp.edge, rooms[0]! / 2 - (list[0]!.loop ? 0 : before));
       const hi = start + span - Math.max(sp.edge, rooms.at(-1)! / 2 - (list.at(-1)!.loop ? 0 : after));
       const seps = rooms.map((w, i) => (i ? (rooms[i - 1]! + w) / 2 : 0));
-      const placed = row(
-        list.map((a) => a.key),
-        seps,
-        lo,
-        hi,
-      );
+      const placed =
+        row(
+          list.map((a) => a.key),
+          seps,
+          lo,
+          hi,
+        ) ?? centred(rooms, start, span);
       list.forEach((a, i) => {
         a.at = placed[i]!;
         a.slot = rooms[i]!;
@@ -1203,9 +1371,10 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
         start + inset,
         start + span - inset,
       );
-      list.forEach((a, i) => {
-        a.at = placed[i]!;
-      });
+      if (placed)
+        list.forEach((a, i) => {
+          a.at = placed[i]!;
+        });
     }
     list.forEach((a) => {
       const from = arrives.get(a);
@@ -1217,8 +1386,13 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
         const reach = Math.max(0, (from.slot ?? 0) - sp.edge) / (from.spread ? 1 : 2);
         const side = attachments.get(`${boxOf.get(from)!.id}|${from.side}`)!;
         const k = side.indexOf(from);
-        const lo = Math.max(from.at - reach, k > 0 ? side[k - 1]!.at + sp.edge : Number.NEGATIVE_INFINITY);
-        const hi = Math.min(from.at + reach, k + 1 < side.length ? side[k + 1]!.at - sp.edge : Number.POSITIVE_INFINITY);
+        const own = range.get(side)!; // and on its box's side, clear of the corners
+        const lo = Math.max(from.at - reach, own.start + sp.edge, k > 0 ? side[k - 1]!.at + sp.edge : Number.NEGATIVE_INFINITY);
+        const hi = Math.min(
+          from.at + reach,
+          own.start + own.span - sp.edge,
+          k + 1 < side.length ? side[k + 1]!.at - sp.edge : Number.POSITIVE_INFINITY,
+        );
         if (lo <= hi) from.at = Math.min(hi, Math.max(lo, a.at));
       }
     });
@@ -1239,18 +1413,18 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
   // ── 3. bend channels per gap (in order of the source port) and lanes per parallel state ──
   const channelUse = new Map<string, Pending[]>();
   const useChannel = (p: Pending, key: string) => (channelUse.get(key) ?? channelUse.set(key, []).get(key)!).push(p);
-  /** past the gap where it joins, an edge merged into a trunk runs in the trunk's one channel */
-  const trunkRuns = new Map<string, Pending[]>();
+  /** past the gap where it joins, an edge of a bundle runs in the bundle's one channel */
+  const bundleRuns = new Map<string, Pending[]>();
   for (const p of pending) {
     const c = p.container;
     if (p.route === "forward" || p.route === "reversed") {
       const a = layerOf(c, childOf(c, p.from)!);
       const b = layerOf(c, childOf(c, p.to)!);
-      const merged = p.route === "forward" && trunkOf(p) !== undefined;
+      const bundle = bundleOf(p);
       for (let g = Math.min(a, b); g < Math.max(a, b); g++) {
         const key = `${c.id}|${g}`;
-        if (merged && g > a) {
-          const run = trunkRuns.get(`${p.to.id}|${key}`) ?? trunkRuns.set(`${p.to.id}|${key}`, []).get(`${p.to.id}|${key}`)!;
+        if (bundle && g > a) {
+          const run = bundleRuns.get(`${bundle}|${key}`) ?? bundleRuns.set(`${bundle}|${key}`, []).get(`${bundle}|${key}`)!;
           run.push(p);
           if (run.length > 1) continue;
         }
@@ -1281,8 +1455,8 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
       p.channels.set(key, i);
     });
   }
-  for (const [k, [first, ...rest]] of trunkRuns) {
-    const key = k.slice(k.indexOf("|") + 1);
+  for (const [k, [first, ...rest]] of bundleRuns) {
+    const key = k.slice(k.lastIndexOf("|", k.lastIndexOf("|") - 1) + 1);
     for (const p of rest) p.channels.set(key, first!.channels.get(key)!);
   }
   const laneUse = new Map<StateNode, Pending[]>();
@@ -1338,7 +1512,14 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
       });
       if (blocked) {
         const { gy, off } = gutter(P, p.y);
-        const xe = dir > 0 ? cr.x + cr.w + off : cr.x - off;
+        // forward, past the labels at the start of the gap after its layer first: its own label sits there
+        const info = infos.get(P);
+        const l = info?.nodes.get(cur)?.layer;
+        const zone =
+          dir > 0 && info && l !== undefined && l < info.layers.length - 1
+            ? contentOrigin(P).x + info.layerX[l]! + info.layerW[l]! + info.gapLabel[l]! - (cr.x + cr.w)
+            : 0;
+        const xe = dir > 0 ? cr.x + cr.w + Math.max(0, zone) + off : cr.x - off;
         pts.push({ x: xe, y: p.y }, { x: xe, y: gy });
         p = { x: border, y: gy };
       } else p = { x: border, y: p.y };
@@ -1644,19 +1825,28 @@ function routeEdges(ctx: RouteContext): Pick<ChartLayout, "edges" | "initials" |
 
 const a0 = (n: number) => Math.max(0, n);
 
+/** A row of slots as wide as `rooms`, centred on a side from `start` over `span`: each slot's middle. */
+function centred(rooms: number[], start: number, span: number): number[] {
+  let x = start + (span - rooms.reduce((a, b) => a + b, 0)) / 2;
+  return rooms.map((w) => {
+    x += w;
+    return x - w / 2;
+  });
+}
+
 /**
  * Positions for a row of ports in a fixed order: each as close to its wish as it can be (least
  * squares), at least `seps[i]` after the one before it, all within [lo, hi]. Subtracting the
  * cumulative gaps turns it into an isotonic regression (pool adjacent violators), whose solution
- * clamped to the bounds is the bounded one. When the row doesn't fit, it is spread from `lo`.
+ * clamped to the bounds is the bounded one. Undefined when the row is longer than its bounds.
  */
-function row(wants: number[], seps: number[], lo: number, hi: number): number[] {
+function row(wants: number[], seps: number[], lo: number, hi: number): number[] | undefined {
   const off: number[] = [];
   seps.forEach((g, i) => {
     off.push(i ? off[i - 1]! + g : 0);
   });
   const top = hi - (off.at(-1) ?? 0);
-  if (top < lo) return off.map((o) => lo + o);
+  if (top < lo - 0.01) return undefined;
   const blocks: { sum: number; n: number }[] = [];
   for (let i = 0; i < wants.length; i++) {
     blocks.push({ sum: wants[i]! - off[i]!, n: 1 });

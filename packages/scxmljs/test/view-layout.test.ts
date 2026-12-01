@@ -12,8 +12,8 @@ import {
   autoCollapse,
   type ChartLayout,
   type Direction,
-  type Point,
   layoutChart,
+  type Point,
   portalTransitions,
   type Rect,
 } from "../src/view/layout.ts";
@@ -31,10 +31,9 @@ const lay = (
   model: Model,
   direction: Direction = "right",
   collapsed?: Set<StateNode>,
-  extra: { maxWidth?: number; portals?: boolean; engine?: "nested" | "layered" } = {},
+  extra: { maxWidth?: number; portals?: boolean } = {},
 ) =>
   layoutChart(model.root, {
-    engine: extra.engine ?? (process.env.ENGINE as "layered" | undefined),
     direction,
     collapsed,
     maxWidth: extra.maxWidth,
@@ -480,7 +479,7 @@ describe("layoutChart: space", () => {
   });
 });
 
-describe("layoutChart: one model (engine: layered)", () => {
+describe("layoutChart: every chart", () => {
   test("every playground chart stays within its drawing, every label on its own edge", async () => {
     const near = (c: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) =>
       Math.hypot(
@@ -491,7 +490,7 @@ describe("layoutChart: one model (engine: layered)", () => {
       const m = await load(await Bun.file(CHARTS + f).text());
       for (const d of ["down", "right"] as const)
         for (const portals of [false, true]) {
-          const layout = lay(m, d, undefined, { portals, engine: "layered" });
+          const layout = lay(m, d, undefined, { portals });
           check(layout);
           for (const e of layout.edges)
             if (e.label && e.kind !== "self") {

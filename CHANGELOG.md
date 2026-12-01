@@ -49,6 +49,16 @@ each event came from, which step processed it, and what a step scheduled.
 
 ### Changed
 
+- **`<scxml-view>` lays a chart out as one model** (`layoutChart`, same API). The whole chart is one
+  layered graph: containers are clusters, and every label is a node in the layer next to its
+  source. One optimisation places boxes, ports, edges and container borders together (network
+  simplex, as in Graphviz's dot), deciding with everything else whether a box grows or an edge bends.
+  - Every label sits on its own edge, and long edges are single straight lines.
+  - Edges into a shared error final merge into one trunk beside the main path.
+  - A chain of states reads as a row.
+  - Over every chart in the repository, in both directions: about half the bends and half the
+    crossings of the previous layout, fewer kinks, 9% more area.
+  - Boxes may now be taller (running right) than their text, to give their edges a straight way out.
 - **The last macrostep comes before `done`**, with the configuration the session ended in (its
   final state). It used to come after `done`, with an empty configuration. Code that read an empty
   `configuration` in a `macrostep` listener as "the session has ended" listens to `done` instead,

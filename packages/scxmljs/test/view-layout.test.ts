@@ -263,6 +263,29 @@ describe("layoutChart", async () => {
     }
   });
 
+  test("labels are part of the layering: each sits on its edge's first stretch, just past its source", async () => {
+    const m = await validation();
+    for (const direction of ["down", "right"] as const) {
+      const l = lay(m, direction);
+      check(l);
+      for (const e of l.edges) {
+        if (!e.label) continue;
+        const [a, b] = [e.points[0]!, e.points[1]!];
+        const mid = { x: e.label.x + e.label.w / 2, y: e.label.y + e.label.h / 2 };
+        // on the segment leaving the source port
+        if (direction === "down") {
+          expect(mid.x).toBeCloseTo(a.x, 5);
+          expect(mid.y).toBeGreaterThan(Math.min(a.y, b.y));
+          expect(mid.y).toBeLessThan(Math.max(a.y, b.y));
+        } else {
+          expect(mid.y).toBeCloseTo(a.y, 5);
+          expect(mid.x).toBeGreaterThan(Math.min(a.x, b.x));
+          expect(mid.x).toBeLessThan(Math.max(a.x, b.x));
+        }
+      }
+    }
+  });
+
   test("a check that refuses in many ways still steps straight on to the next one", async () => {
     // its box grows to hold every refusal's label; the next state lines up with the port it leaves from
     const reasons = ["missing", "malformed", "expired", "revoked", "not.allowed", "too.large"];

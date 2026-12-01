@@ -249,7 +249,8 @@ describe("layoutChart", async () => {
       for (const e of refusals) {
         expect(e.points.at(-1)!.x).toBeCloseTo(end.x, 5);
         expect(e.points.at(-1)!.y).toBeCloseTo(end.y, 5);
-        expect(e.points.length).toBeLessThanOrEqual(4);
+        // running down in two bends; running right its label fans out first: a jog to it, then the trunk
+        expect(e.points.length).toBeLessThanOrEqual(direction === "down" ? 4 : 6);
       }
       // they share the trunk: past where they join it, every refusal runs on one line
       const lastMile = (e: (typeof refusals)[number]) => e.points.at(-2)!;
@@ -263,24 +264,36 @@ describe("layoutChart", async () => {
     }
   });
 
-  test("labels are part of the layering: each sits on its edge's first stretch, just past its source", async () => {
+  test("labels are part of the layering: each on its own edge, in the gap just past its source", async () => {
     const m = await validation();
     for (const direction of ["down", "right"] as const) {
       const l = lay(m, direction);
       check(l);
+      const box = (id: string) => l.boxes.find((b) => b.node.id === id)!.rect;
       for (const e of l.edges) {
         if (!e.label) continue;
-        const [a, b] = [e.points[0]!, e.points[1]!];
         const mid = { x: e.label.x + e.label.w / 2, y: e.label.y + e.label.h / 2 };
-        // on the segment leaving the source port
+        // on its edge: on a segment along the layers
+        const on = e.points.slice(1).some((b, i) => {
+          const a = e.points[i]!;
+          return direction === "down"
+            ? Math.abs(a.x - mid.x) < 0.5 && Math.abs(b.x - mid.x) < 0.5 && Math.min(a.y, b.y) < mid.y && mid.y < Math.max(a.y, b.y)
+            : Math.abs(a.y - mid.y) < 0.5 && Math.abs(b.y - mid.y) < 0.5 && Math.min(a.x, b.x) < mid.x && mid.x < Math.max(a.x, b.x);
+        });
+        expect(on).toBe(true);
+        // past its source, before the next state: running down on the stretch leaving its port (its
+        // labels stack there), running right in the gap after it (its labels fan out there)
+        const src = box(e.from.id);
+        const i = CHECKS.indexOf(e.from.id);
+        if (i < 0 || i + 1 >= CHECKS.length) continue;
+        const next = box(CHECKS[i + 1]!);
         if (direction === "down") {
-          expect(mid.x).toBeCloseTo(a.x, 5);
-          expect(mid.y).toBeGreaterThan(Math.min(a.y, b.y));
-          expect(mid.y).toBeLessThan(Math.max(a.y, b.y));
+          expect(mid.x).toBeCloseTo(e.points[0]!.x, 5);
+          expect(mid.y).toBeGreaterThan(src.y + src.h);
+          expect(mid.y).toBeLessThan(next.y);
         } else {
-          expect(mid.y).toBeCloseTo(a.y, 5);
-          expect(mid.x).toBeGreaterThan(Math.min(a.x, b.x));
-          expect(mid.x).toBeLessThan(Math.max(a.x, b.x));
+          expect(mid.x).toBeGreaterThan(src.x + src.w);
+          expect(mid.x).toBeLessThan(next.x);
         }
       }
     }

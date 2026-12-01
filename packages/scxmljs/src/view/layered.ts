@@ -46,6 +46,7 @@ const SPACING: Spacing = { node: 18, layer: 44, padding: 14, edge: 10, label: 6 
 const INITIAL_DOT = 10;
 /** how far an edge's end keeps from its box's corners */
 const INSET = 4;
+const OPTIMISE = !(globalThis as { process?: { env: Record<string, string> } }).process?.env.NO_NS;
 
 type NodeKind = "box" | "label" | "dummy" | "top" | "bottom";
 
@@ -212,14 +213,21 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
   };
   const order = [...leaves].sort((a, b) => (before(a, b) ? -1 : before(b, a) ? 1 : 0));
   const index = new Map(order.map((s, i) => [s, i]));
-  const leavesOf = (s: StateNode): StateNode[] => (isLeaf(s) ? [s] : leaves.filter((l) => within(l, s)));
+  const leavesMemo = new Map<StateNode, StateNode[]>();
+  const leavesOf = (s: StateNode): StateNode[] => {
+    let out = leavesMemo.get(s);
+    if (!out) {
+      out = isLeaf(s) ? [s] : leaves.filter((l) => within(l, s));
+      leavesMemo.set(s, out);
+    }
+    return out;
+  };
   for (const e of edges) {
     if (e.kind !== "forward" || !before(e.to, e.from)) continue;
     e.reversed = true;
     e.kind = "back";
     [e.tail, e.head] = [e.head, e.tail];
   }
-
   // ── 3. layers ──
   // box layers by longest path in the chart's order
   const succ = new Map<StateNode, Set<StateNode>>(leaves.map((l) => [l, new Set()]));
@@ -372,16 +380,16 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     const last = e.chain.at(-1);
     if (!endNode(e.head) && last) (containerEnds.get(last) ?? containerEnds.set(last, []).get(last)!).push(e.head.state);
   }
-
   // ── 4. order within layers ──
-  const borderNode = new Map<string, GNode>();
+  const borderNode = new Map<StateNode, { top: GNode[]; bottom: GNode[] }>();
   const border = (c: StateNode, l: number, kind: "top" | "bottom") => {
-    const key = `${c.id}|${l}|${kind}`;
-    let n = borderNode.get(key);
-    if (!n) {
-      n = node(kind, c.parent!, l, { along: 0, cross: 0 }, { state: c });
-      borderNode.set(key, n);
+    let list = borderNode.get(c);
+    if (!list) {
+      list = { top: [], bottom: [] };
+      borderNode.set(c, list);
     }
+    let n = list[kind][l];
+    if (!n) list[kind][l] = n = node(kind, c.parent!, l, { along: 0, cross: 0 }, { state: c });
     return n;
   };
   const childContainers = new Map<StateNode, StateNode[]>(containers.map((c) => [c, kidsOf(c).filter((k) => span.has(k))]));
@@ -443,25 +451,34 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
       arrange(l, (n) => docKey.get(n)!),
     );
 
+  /** crossings between neighbouring layers: inversions among each pair's links, counted with a Fenwick tree */
   const crossings = () => {
     let total = 0;
     for (let l = 0; l + 1 < nLayers; l++) {
-      const pairs: [number, number][] = [];
-      for (const a of layers[l]!) for (const b of downs.get(a) ?? []) pairs.push([a.pos, b.pos]);
-      for (let i = 0; i < pairs.length; i++)
-        for (let j = i + 1; j < pairs.length; j++) {
-          const [a, b] = pairs[i]!;
-          const [c, d] = pairs[j]!;
-          if ((a - c) * (b - d) < 0) total++;
-        }
+      const pairs: number[] = [];
+      for (const a of layers[l]!) for (const b of downs.get(a) ?? []) pairs.push(a.pos * 65536 + b.pos);
+      pairs.sort((x, y) => x - y);
+      const size = layers[l + 1]!.length + 1;
+      const tree = new Int32Array(size + 1);
+      let seen = 0;
+      for (const key of pairs) {
+        const b = (key % 65536) + 1;
+        // how many earlier links end after this one
+        let le = 0;
+        for (let i = b; i > 0; i -= i & -i) le += tree[i]!;
+        total += seen - le;
+        for (let i = b; i <= size; i += i & -i) tree[i]!++;
+        seen++;
+      }
     }
     return total;
   };
+
   const endKey = (n: GNode): number[] => (containerEnds.get(n) ?? []).map((c) => clusterKey.get(c) ?? 0.5);
   computeClusterKeys();
   let best = layers.map((l) => [...l]);
   let bestCross = crossings();
-  for (let it = 0; it < 12 && bestCross > 0; it++) {
+  for (let it = 0, stale = 0; it < 12 && bestCross > 0 && stale < 3; it++) {
     computeClusterKeys();
     const forward = it % 2 === 0;
     for (let k = 1; k < nLayers; k++) {
@@ -479,10 +496,10 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     if (c < bestCross) {
       bestCross = c;
       best = layers.map((l) => [...l]);
-    }
+      stale = 0;
+    } else stale++;
   }
   for (let l = 0; l < nLayers; l++) setLayer(l, best[l]!);
-
   // ── 5. positions across the layers ──
   const insideOf = (n: GNode, c: StateNode) =>
     n.kind === "top" || n.kind === "bottom" ? n.state !== c && within(n.state!, c) : within(n.cluster, c);
@@ -501,12 +518,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     if (!inner) {
       const kinds = [a.kind, b.kind];
       // (running down two labels are two lines: an edge's gap apart, their pills in rows)
-      gap =
-        kinds.includes("dummy") || (down && a.kind === "label" && b.kind === "label")
-          ? sp.edge
-          : kinds.includes("label")
-            ? sp.label
-            : sp.node;
+      gap = kinds.includes("dummy") || (down && kinds.includes("label")) ? sp.edge : kinds.includes("label") ? sp.label : sp.node;
     }
     // running down a label is wide across the layers: it may lie over a neighbour's line (crossing
     // it), not over a border; labels keep off each other in rows (below)
@@ -515,10 +527,8 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     return half(a, b) + half(b, a) + gap;
   };
   /** how far an edge's end keeps from a box's corners: off a final's rounded ends */
-  const insetOf = (s: StateNode, cross: number) => {
-    if (s.kind !== "final" || collapsed.has(s)) return INSET;
-    return down ? Math.max(INSET, boxNode.get(s)!.along / 2) : cross / 4;
-  };
+  /** how far an edge's end keeps from a box's corners (a final's rounded ends: see the curve, below) */
+  const insetOf = (_s: StateNode, _cross: number) => INSET;
   const isInner = (n: GNode) => n.kind !== "box";
   /** a border node's neighbour on the same border, one layer back */
   const borderUp = (n: GNode, dir: 1 | -1) => {
@@ -529,8 +539,10 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
   };
   const brandesKoepf = (): { y: Map<GNode, number>; rootOf: Map<GNode, GNode> } => {
     const results: { y: Map<GNode, number>; dir: 1 | -1; rootOf: Map<GNode, GNode> }[] = [];
-    for (const vdir of [1, -1] as const)
-      for (const hdir of [1, -1] as const) {
+    // the solve below refines these: one placement is start enough (all four when it does not run)
+    const dirs: (1 | -1)[] = OPTIMISE ? [1] : [1, -1];
+    for (const vdir of dirs)
+      for (const hdir of dirs) {
         const ls = vdir > 0 ? layers : [...layers].reverse();
         const hpos = (n: GNode) => (hdir > 0 ? n.pos : layers[n.layer]!.length - 1 - n.pos);
         const upper = (n: GNode) => (vdir > 0 ? ups : downs).get(n) ?? [];
@@ -665,7 +677,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
   // a box is as tall across as its edges need to leave (or arrive) side by side, stacked tightly; a
   // final keeps its size: its edges arrive close together
   for (const b of boxNode.values()) {
-    if (down || b.state!.kind === "final") continue;
+    if (OPTIMISE || down || b.state!.kind === "final") continue;
     for (const side of [ups.get(b)!, downs.get(b)!]) {
       if (side.length < 2) continue;
       const sorted = [...side].sort((x, y) => x.pos - y.pos);
@@ -683,9 +695,187 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
       b.cross = Math.max(b.cross, need);
     }
   }
+  /**
+   * Every position across the layers at once (as dot does): each link between neighbouring layers
+   * costs its weight times how far its ends are apart (32 along an edge's line), every node keeps its
+   * gap to the next in its layer, and each container's top border is one variable, its bottom another,
+   * so its sides are straight. A box has a top and a bottom of its own, at least its text apart, each
+   * pixel more costing a little (a final's more, so its arrows share a point instead); its ports sit
+   * between them, off its corners, an edge's spacing apart in the order of where they go (arrows
+   * coming in may share one), each pulled level with its edge's line. So whether a box grows or an
+   * edge bends is one decision with all the others. Solved by network simplex, from Brandes and Köpf.
+   */
+  /** where network simplex put each box's port for each neighbour (`${box id}|${neighbour id}`) */
+  const portY = new Map<string, number>();
+  const textCross = new Map([...boxNode.values()].map((b) => [b, b.cross]));
+  const optimise = () => {
+    const nodes = layers.flat();
+    // a node's variables: its top and bottom (the same one, with offsets, for all but a box)
+    const topVar = new Map<GNode, number>();
+    const bottomVar = new Map<GNode, number>();
+    const borderVar = new Map<string, number>();
+    let n = 1; // 0: a root below everything, so the graph is connected
+    for (const v of nodes) {
+      if (v.kind === "top" || v.kind === "bottom") {
+        const key = `${v.state!.id}|${v.kind}`;
+        let i = borderVar.get(key);
+        if (i === undefined) {
+          i = n++;
+          borderVar.set(key, i);
+        }
+        topVar.set(v, i);
+        bottomVar.set(v, i);
+      } else if (v.kind === "box") {
+        topVar.set(v, n++);
+        bottomVar.set(v, n++);
+      } else {
+        const i = n++;
+        topVar.set(v, i);
+        bottomVar.set(v, i);
+      }
+    }
+    const isBox = (v: GNode) => v.kind === "box";
+    const ev: number[] = [];
+    const ew: number[] = [];
+    const len: number[] = [];
+    const wt: number[] = [];
+    const seen = new Map<string, number>();
+    const constrain = (a: number, b: number, l: number, w = 0) => {
+      if (a === b) return;
+      const key = `${a}|${b}`;
+      const k = seen.get(key);
+      if (k !== undefined) {
+        len[k] = Math.max(len[k]!, l);
+        wt[k] = Math.max(wt[k]!, w);
+        return;
+      }
+      seen.set(key, ev.length);
+      ev.push(a);
+      ew.push(b);
+      len.push(l);
+      wt.push(w);
+    };
+    // neighbours in a layer: the one below starts its gap past the one above's bottom (a box's sizes
+    // are its variables', so its half of the gap is taken out)
+    for (const layer of layers)
+      for (let k = 0; k + 1 < layer.length; k++) {
+        const a = layer[k]!;
+        const b = layer[k + 1]!;
+        const gap = sep(a, b) - (isBox(a) ? a.cross / 2 : 0) - (isBox(b) ? b.cross / 2 : 0);
+        constrain(bottomVar.get(a)!, topVar.get(b)!, Math.ceil(gap));
+      }
+    for (const b of boxNode.values())
+      constrain(topVar.get(b)!, bottomVar.get(b)!, Math.ceil(textCross.get(b)!), b.state!.kind === "final" ? 20 : 4);
+    const portVar = new Map<string, number>();
+    const pull: [number, number, number][] = []; // a, b, weight
+    const portLinked = new Set<string>();
+    const portRuns: { top: number; ports: number[]; gaps: number[] }[] = [];
+    for (const b of boxNode.values()) {
+      const top = topVar.get(b)!;
+      const bottom = bottomVar.get(b)!;
+      for (const side of [ups.get(b)!, downs.get(b)!]) {
+        const sorted = [...side].sort((x, y) => x.pos - y.pos);
+        if (!sorted.length) continue;
+        let prev = -1;
+        let prevArrow = false;
+        const run = { top, ports: [] as number[], gaps: [] as number[] };
+        portRuns.push(run);
+        for (const v of sorted) {
+          const pv = n++;
+          portVar.set(`${b.id}|${v.id}`, pv);
+          portLinked.add(`${b.id}|${v.id}`);
+          constrain(top, pv, INSET);
+          constrain(pv, bottom, INSET);
+          // a line follows the box it leaves before the one it reaches (a tie leaves it level with neither)
+          const arrow = !!v.edge && !v.edge.loop && v.edge.to === b.state;
+          pull.push([pv, topVar.get(v)!, arrow ? 8 : 10]);
+          // arrows coming in may share a point (a trunk); an edge leaving keeps its own
+          const gap = arrow && prevArrow ? 0 : sp.edge;
+          if (prev >= 0) constrain(prev, pv, gap);
+          run.ports.push(pv);
+          run.gaps.push(prev >= 0 ? gap : 0);
+          prev = pv;
+          prevArrow = arrow;
+        }
+      }
+    }
+    for (const u of nodes)
+      for (const v of downs.get(u) ?? []) {
+        if (portLinked.has(`${u.id}|${v.id}`) || portLinked.has(`${v.id}|${u.id}`)) continue;
+        pull.push([topVar.get(u)!, topVar.get(v)!, 32]);
+      }
+    const auxStart = n;
+    // every variable nothing else holds from above hangs from the root
+    const held = new Uint8Array(auxStart);
+    for (let k = 0; k < ev.length; k++) held[ew[k]!] = 1;
+    for (let v = 1; v < auxStart; v++) if (!held[v]) constrain(0, v, 0);
+    const constraints = ev.length;
+    for (const [a, b, w] of pull) {
+      if (a === b) continue;
+      const x = n++;
+      for (const t of [a, b]) {
+        ev.push(x);
+        ew.push(t);
+        len.push(0);
+        wt.push(w);
+      }
+      ev.push(0);
+      ew.push(x);
+      len.push(-1e6);
+      wt.push(0);
+    }
+    // a feasible start: Brandes and Köpf's positions, pushed apart where rounding the gaps up needs it
+    const rank = new Float64Array(n);
+    for (const v of nodes) {
+      rank[topVar.get(v)!] = Math.round(v.y - (isBox(v) ? v.cross / 2 : 0));
+      if (isBox(v)) rank[bottomVar.get(v)!] = rank[topVar.get(v)!]! + Math.ceil(v.cross);
+    }
+    for (const run of portRuns) {
+      let y = rank[run.top]! + INSET;
+      run.ports.forEach((pv, i) => {
+        y += run.gaps[i]!;
+        rank[pv] = y;
+      });
+    }
+    rank[0] = Math.min(0, ...nodes.map((v) => rank[topVar.get(v)!]!)) - 1e5;
+    const succ: number[][] = Array.from({ length: auxStart }, () => []);
+    const indeg = new Int32Array(auxStart);
+    for (let k = 0; k < constraints; k++) {
+      succ[ev[k]!]!.push(k);
+      indeg[ew[k]!]!++;
+    }
+    const queue: number[] = [];
+    for (let v = 0; v < auxStart; v++) if (indeg[v] === 0) queue.push(v);
+    let done = 0;
+    while (queue.length) {
+      const a = queue.pop()!;
+      done++;
+      for (const k of succ[a]!) {
+        const b = ew[k]!;
+        rank[b] = Math.max(rank[b]!, rank[a]! + len[k]!);
+        if (--indeg[b]! === 0) queue.push(b);
+      }
+    }
+    if (done < auxStart) return false;
+    for (let x = auxStart; x < n; x++) rank[x] = Number.POSITIVE_INFINITY;
+    for (let k = constraints; k < ev.length; k++) if (ev[k]! >= auxStart) rank[ev[k]!] = Math.min(rank[ev[k]!]!, rank[ew[k]!]!);
+    if (!networkSimplex(n, { ev, ew, len, wt }, rank)) return false;
+    for (const v of nodes) {
+      if (isBox(v)) {
+        const t = rank[topVar.get(v)!]!;
+        const b = rank[bottomVar.get(v)!]!;
+        v.cross = b - t;
+        v.y = (t + b) / 2;
+      } else v.y = rank[topVar.get(v)!]!;
+    }
+    for (const [key, pv] of portVar) portY.set(key, rank[pv]!);
+    return true;
+  };
   {
     const { y, rootOf } = brandesKoepf();
     for (const n of layers.flat()) n.y = y.get(n)!;
+    const optimised = OPTIMISE && optimise();
+
     // each straight block (a box, or an edge's line) slides to where most of its links run straight,
     // within the room its neighbours in each layer leave: a link is straight when its ends are level,
     // or one is a box the other reaches
@@ -708,7 +898,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
       if (run.length) blocks.set(run[0]!, run);
     }
     const reach = (n: GNode) => (n.kind === "box" ? n.cross / 2 - insetOf(n.state!, n.cross) : 0);
-    for (let round = 0; round < 4; round++) {
+    for (let round = 0; round < (optimised ? 0 : 4); round++) {
       let moved = false;
       for (const block of blocks.values()) {
         const mine = new Set(block);
@@ -757,9 +947,101 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
       if (!moved) break;
     }
   }
+  // an edge's line that steps by less than 12px (a kink): the run on one side of the step moves level
+  // with the other, when each of its nodes keeps its gaps in its layer, and a box at its end still
+  // reaches it with the port an edge's spacing from the others on that side
+  const STEP = 12;
+  const slide = (run: GNode[], d: number, end?: { box: GNode; near: GNode }) => {
+    for (const u of run) {
+      const layer = layers[u.layer]!;
+      const prev = layer[u.pos - 1];
+      const next = layer[u.pos + 1];
+      const y = u.y + d;
+      if (prev && !run.includes(prev) && y < prev.y + sep(prev, u) - 0.01) return false;
+      if (next && !run.includes(next) && y > next.y - sep(u, next) + 0.01) return false;
+    }
+    if (end) {
+      const key = `${end.box.id}|${end.near.id}`;
+      const at = portY.get(key);
+      if (at === undefined) return false;
+      const y = end.near.y + d;
+      const reach = end.box.cross / 2 - insetOf(end.box.state!, end.box.cross);
+      if (Math.abs(y - end.box.y) > reach + 0.01) return false;
+      for (const [k, v] of portY) {
+        if (k === key || !k.startsWith(`${end.box.id}|`) || Math.abs(v - at) < 0.01) continue;
+        const other = layers.flat().find((n) => `${end.box.id}|${n.id}` === k);
+        if (!other || other.layer !== end.near.layer) continue;
+        if (Math.abs(v - y) < sp.edge - 0.01) return false;
+      }
+      portY.set(key, y);
+    }
+    for (const u of run) u.y += d;
+    return true;
+  };
+  for (const e of edges) {
+    const c = e.chain;
+    for (let i = 0; i + 1 < c.length; i++) {
+      const d = c[i + 1]!.y - c[i]!.y;
+      if (Math.abs(d) < 0.5 || Math.abs(d) >= STEP) continue;
+      let a = i;
+      while (a > 0 && Math.abs(c[a - 1]!.y - c[i]!.y) < 0.5) a--;
+      let b = i + 1;
+      while (b + 1 < c.length && Math.abs(c[b + 1]!.y - c[i + 1]!.y) < 0.5) b++;
+      const before = c.slice(a, i + 1);
+      const after = c.slice(i + 1, b + 1);
+      const tailBox = boxNode.get(e.tail.state);
+      const headBox = boxNode.get(e.head.state);
+      const endOf = (_run: GNode[], atTail: boolean) =>
+        atTail
+          ? a === 0 && tailBox && !e.tail.inner
+            ? { box: tailBox, near: c[0]! }
+            : undefined
+          : b === c.length - 1 && headBox && !e.head.inner
+            ? { box: headBox, near: c.at(-1)! }
+            : undefined;
+      // a run that ends at a container's border stays (its port is not solved here)
+      const free = (run: GNode[], atTail: boolean) => (atTail ? a > 0 || !!tailBox : b < c.length - 1 || !!headBox) && run.length > 0;
+      const tries: [GNode[], number, boolean][] =
+        before.length <= after.length
+          ? [
+              [before, d, true],
+              [after, -d, false],
+            ]
+          : [
+              [after, -d, false],
+              [before, d, true],
+            ];
+      for (const [run, dd, atTail] of tries) if (free(run, atTail) && slide(run, dd, endOf(run, atTail))) break;
+    }
+    // a port a few pixels off its line: the line's straight run moves onto the port, or the port onto the line
+    for (const atTail of [true, false]) {
+      if (!c.length) continue;
+      const end = atTail ? e.tail : e.head;
+      const box = !end.inner ? boxNode.get(end.state) : undefined;
+      if (!box) continue;
+      const near = atTail ? c[0]! : c.at(-1)!;
+      const key = `${box.id}|${near.id}`;
+      const at = portY.get(key);
+      if (at === undefined) continue;
+      const d = at - near.y;
+      if (Math.abs(d) < 0.5 || Math.abs(d) >= STEP) continue;
+      const run: GNode[] = [];
+      if (atTail) for (let k = 0; k < c.length && Math.abs(c[k]!.y - near.y) < 0.5; k++) run.push(c[k]!);
+      else for (let k = c.length - 1; k >= 0 && Math.abs(c[k]!.y - near.y) < 0.5; k--) run.push(c[k]!);
+      // the whole line moving would only move the step to the other end
+      const whole = run.length === c.length;
+      const other = atTail ? e.head : e.tail;
+      const otherBox = !other.inner ? boxNode.get(other.state) : undefined;
+      const otherKey = otherBox ? `${otherBox.id}|${(atTail ? c.at(-1) : c[0])!.id}` : undefined;
+      const otherLevel = otherKey !== undefined && Math.abs((portY.get(otherKey) ?? Number.NaN) - near.y) < 0.5;
+      if (!(whole && otherLevel) && slide(run, d, whole && otherKey ? { box: otherBox!, near: (atTail ? c.at(-1) : c[0])! } : undefined))
+        continue;
+      slide([], 0, { box, near });
+    }
+  }
   const minY = Math.min(...layers.flat().map((n) => n.y - n.cross / 2));
   for (const n of layers.flat()) n.y -= minY;
-
+  for (const [k, v] of portY) portY.set(k, v - minY);
   // ── 6. positions along the layers ──
   // running down, a label layer's labels take rows, each label in the first row where it touches no other
   const labelRow = new Map<GNode, number>();
@@ -850,7 +1132,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
   // ports: the ends on each side of a box (or of a container's border), placed together, in the
   // order of where they go. Each as level with its line as the side allows; when they don't all
   // fit, the ones leaving spread evenly and the arrows coming in that would touch share a point.
-  type Port = { edge: GEdge; atHead: boolean; arrow: boolean; want: number; y: number };
+  type Port = { edge: GEdge; atHead: boolean; arrow: boolean; want: number; y: number; solved?: number };
   const sides = new Map<string, { range: [number, number]; ports: Port[] }>();
   const portOf = new Map<string, Port>();
   for (const e of edges) {
@@ -864,12 +1146,50 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     ] as const) {
       const key = `${end.state.id}|${end.inner}|${atHead}`;
       const side = sides.get(key) ?? sides.set(key, { range: rangeOf(end), ports: [] }).get(key)!;
-      const port: Port = { edge: e, atHead, arrow: atHead !== e.reversed, want, y: want };
+      const box = !end.inner ? boxNode.get(end.state) : undefined;
+      const near = atHead ? e.chain.at(-1) : e.chain[0];
+      const solved = box && near ? portY.get(`${box.id}|${near.id}`) : undefined;
+      const port: Port = { edge: e, atHead, arrow: atHead !== e.reversed, want, y: want, solved };
       side.ports.push(port);
       portOf.set(`${edgeIdOf(e)}|${atHead}`, port);
     }
   }
   for (const { range, ports } of sides.values()) {
+    if (ports.every((q) => q.solved !== undefined)) {
+      // the solve values total distance, not being level: a port a few pixels off its line snaps onto
+      // it when the box reaches it and the side's other ports stay an edge's spacing away (a shared
+      // port takes the one line it reaches)
+      const [lo, hi] = range;
+      const shared = new Map<number, Port[]>();
+      for (const q of ports) (shared.get(q.solved!) ?? shared.set(q.solved!, []).get(q.solved!)!).push(q);
+      for (const [y, group] of shared) {
+        const reachable = group.map((q) => q.want).filter((w) => w >= lo - 0.01 && w <= hi + 0.01);
+        const level = group.length > 1 && reachable.length ? reachable.reduce((a, b) => (Math.abs(b - y) < Math.abs(a - y) ? b : a)) : y;
+        for (const q of group) q.y = level;
+      }
+      // arrows closer than an edge's spacing merge, at the point of one level with its line
+      const arrows = ports.filter((q) => q.arrow).sort((a, b) => a.y - b.y);
+      for (let i = 0; i < arrows.length; ) {
+        let j = i + 1;
+        while (j < arrows.length && arrows[j]!.y - arrows[j - 1]!.y < sp.edge - 0.01) j++;
+        if (j - i > 1) {
+          const group = arrows.slice(i, j);
+          const level = group.find((q) => Math.abs(q.want - q.y) < 0.5) ?? group[Math.floor(group.length / 2)]!;
+          for (const q of group) q.y = level.y;
+        }
+        i = j;
+      }
+      const sorted = [...ports].sort((a, b) => a.y - b.y);
+      for (let i = 0; i < sorted.length; i++) {
+        const q = sorted[i]!;
+        const w = q.want;
+        if (Math.abs(w - q.y) < 0.5 || Math.abs(w - q.y) >= 12 || w < lo - 0.01 || w > hi + 0.01) continue;
+        if (shared.get(q.solved!)!.length > 1) continue;
+        const clear = sorted.every((o) => o === q || o.y === q.y || Math.abs(o.y - w) >= sp.edge - 0.01);
+        if (clear) q.y = w;
+      }
+      continue;
+    }
     ports.sort((a, b) => a.want - b.want);
     const [lo, hi] = range;
     const all = row(
@@ -1052,6 +1372,18 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
         }
       }
       pts.push({ x: endX(e.head, true), y: st.at(-1)!.y });
+      // a final's end is a half circle: an end off its middle meets the curve further in
+      const curve = (end: End, p: Point, dir: 1 | -1) => {
+        if (end.inner || end.state.kind !== "final" || collapsed.has(end.state)) return;
+        const r = canonRect.get(end.state)!;
+        // the corners' radius is half the smaller side; past the side's flat middle the end meets the
+        // curve further in
+        const R = Math.min(r.h, r.w) / 2;
+        const e = Math.min(R, Math.max(0, Math.abs(p.y - (r.y + r.h / 2)) - (r.h / 2 - R)));
+        p.x += dir * (R - Math.sqrt(R * R - e * e));
+      };
+      curve(e.tail, pts[0]!, -1);
+      curve(e.head, pts.at(-1)!, 1);
       if (e.reversed) pts.reverse();
     }
     out.push({
@@ -1071,7 +1403,6 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     if (labelled.has(e.transition)) e.label = undefined;
     else labelled.add(e.transition);
   }
-
   // initial markers
   const initials: InitialMarker[] = [];
   for (const [c, ts] of initialTargets)
@@ -1142,6 +1473,210 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
   const height = Math.max(...all2.map((r) => r.y + r.h)) + dy + sp.padding;
   boxes[0]!.rect = { x: 0, y: 0, w: width, h: height };
   return { width, height, direction: down ? "down" : "right", boxes, edges: out, initials, inside };
+}
+
+/**
+ * Network simplex (Gansner, Koutsofios, North and Vo, "A technique for drawing directed graphs",
+ * 1993): ranks for `n` nodes that minimise the sum over edges of weight × (rank of head − rank of
+ * tail), each edge at least its `len` long. `rank` comes in feasible and leaves optimal.
+ */
+function networkSimplex(n: number, g: { ev: number[]; ew: number[]; len: number[]; wt: number[] }, rank: Float64Array): boolean {
+  const { ev, ew, len, wt } = g;
+  const m = ev.length;
+  // incidence lists, compact
+  const incStart = new Int32Array(n + 1);
+  for (let k = 0; k < m; k++) {
+    incStart[ev[k]! + 1]!++;
+    incStart[ew[k]! + 1]!++;
+  }
+  for (let v = 0; v < n; v++) incStart[v + 1]! += incStart[v]!;
+  const inc = new Int32Array(2 * m);
+  {
+    const fill = incStart.slice(0, n);
+    for (let k = 0; k < m; k++) {
+      inc[fill[ev[k]!]!++] = k;
+      inc[fill[ew[k]!]!++] = k;
+    }
+  }
+  const slack = (k: number) => rank[ew[k]!]! - rank[ev[k]!]! - len[k]!;
+  const EPS = 1e-6;
+  // a tight spanning tree
+  const inTree = new Uint8Array(n);
+  const treeEdge = new Uint8Array(m);
+  const members = new Int32Array(n);
+  let count = 1;
+  members[0] = 0;
+  inTree[0] = 1;
+  let scanned = 0;
+  const grow = (from: number) => {
+    for (let i = from; i < count; i++) {
+      const v = members[i]!;
+      for (let j = incStart[v]!; j < incStart[v + 1]!; j++) {
+        const k = inc[j]!;
+        const w = ev[k] === v ? ew[k]! : ev[k]!;
+        if (inTree[w] || Math.abs(slack(k)) > EPS) continue;
+        inTree[w] = 1;
+        treeEdge[k] = 1;
+        members[count++] = w;
+      }
+    }
+  };
+  grow(0);
+  while (count < n) {
+    let best = -1;
+    let bestSlack = Number.POSITIVE_INFINITY;
+    for (let k = 0; k < m; k++) {
+      if (inTree[ev[k]!] === inTree[ew[k]!]) continue;
+      const s = slack(k);
+      if (s < bestSlack) {
+        bestSlack = s;
+        best = k;
+      }
+    }
+    if (best < 0) break;
+    const delta = inTree[ev[best]!] ? bestSlack : -bestSlack;
+    for (let i = 0; i < count; i++) rank[members[i]!] = rank[members[i]!]! + delta;
+    scanned = 0;
+    grow(scanned);
+  }
+  if (count < n) return false;
+  // the tree: adjacency, a post-order numbering (lim, and low, the least lim below), parents
+  const tAdj: number[][] = Array.from({ length: n }, () => []);
+  for (let k = 0; k < m; k++)
+    if (treeEdge[k]) {
+      tAdj[ev[k]!]!.push(k);
+      tAdj[ew[k]!]!.push(k);
+    }
+  const low = new Int32Array(n);
+  const lim = new Int32Array(n);
+  const par = new Int32Array(n).fill(-1);
+  const byLim = new Int32Array(n + 1);
+  const cut = new Float64Array(m);
+  const stackV = new Int32Array(n);
+  const stackI = new Int32Array(n);
+  /** number the subtree below `root` (reached through `parEdge`) in post-order from `from` */
+  const number = (root: number, parEdge: number, from: number) => {
+    let next = from;
+    let sp = 0;
+    stackV[0] = root;
+    stackI[0] = 0;
+    par[root] = parEdge;
+    low[root] = next;
+    while (sp >= 0) {
+      const v = stackV[sp]!;
+      const i = stackI[sp]!;
+      const adj = tAdj[v]!;
+      if (i < adj.length) {
+        stackI[sp] = i + 1;
+        const k = adj[i]!;
+        if (k === par[v]) continue;
+        const w = ev[k] === v ? ew[k]! : ev[k]!;
+        par[w] = k;
+        low[w] = next;
+        sp++;
+        stackV[sp] = w;
+        stackI[sp] = 0;
+      } else {
+        sp--;
+        lim[v] = next;
+        byLim[next] = v;
+        next++;
+      }
+    }
+  };
+  number(0, -1, 1);
+  const other = (k: number, v: number) => (ev[k] === v ? ew[k]! : ev[k]!);
+  // cut values, children first
+  for (let l = 1; l <= n; l++) {
+    const child = byLim[l]!;
+    const e = par[child]!;
+    if (e < 0) continue;
+    const p = other(e, child);
+    const childIsTail = ev[e] === child;
+    let c = wt[e]!;
+    for (let j = incStart[child]!; j < incStart[child + 1]!; j++) {
+      const f = inc[j]!;
+      if (f === e) continue;
+      const isOut = ev[f] === child;
+      const o = isOut ? ew[f]! : ev[f]!;
+      if (o === p) continue;
+      const toHead = isOut === childIsTail;
+      c += toHead ? wt[f]! : -wt[f]!;
+      if (treeEdge[f]) c += toHead ? -cut[f]! : cut[f]!;
+    }
+    cut[e] = c;
+  }
+  // ranks from the tree, so every tree edge is tight
+  for (let l = n; l >= 1; l--) {
+    const v = byLim[l]!;
+    const e = par[v]!;
+    if (e < 0) continue;
+    const p = other(e, v);
+    rank[v] = ev[e] === v ? rank[p]! - len[e]! : rank[p]! + len[e]!;
+  }
+  const descends = (v: number, root: number) => low[root]! <= lim[v]! && lim[v]! <= lim[root]!;
+  /** from `v` up to the first node above `w`, adjusting the cut values on the way (Graphviz's treeupdate) */
+  const climb = (start: number, w: number, value: number, dir: boolean) => {
+    let v = start;
+    while (!(low[v]! <= lim[w]! && lim[w]! <= lim[v]!)) {
+      const e = par[v]!;
+      const d = v === ev[e] ? dir : !dir;
+      cut[e] = cut[e]! + (d ? value : -value);
+      v = lim[ev[e]!]! > lim[ew[e]!]! ? ev[e]! : ew[e]!;
+    }
+    return v;
+  };
+  let cursor = 0;
+  for (let it = 0; it < 4 * n + 100; it++) {
+    let leave = -1;
+    for (let j = 0; j < m; j++) {
+      const k = (cursor + j) % m;
+      if (treeEdge[k] && cut[k]! < -EPS) {
+        leave = k;
+        break;
+      }
+    }
+    if (leave < 0) break;
+    cursor = leave + 1;
+    const v = ev[leave]!;
+    const w = ew[leave]!;
+    const flip = lim[v]! > lim[w]!;
+    const below = flip ? w : v;
+    let enter = -1;
+    let bestSlack = Number.POSITIVE_INFINITY;
+    for (let k = 0; k < m; k++) {
+      if (treeEdge[k]) continue;
+      if (flip === descends(ev[k]!, below) && flip !== descends(ew[k]!, below)) {
+        const s = slack(k);
+        if (s < bestSlack) {
+          bestSlack = s;
+          enter = k;
+        }
+      }
+    }
+    if (enter < 0) break;
+    // the subtree below the leaving edge moves so the entering one is tight
+    const delta = slack(enter);
+    if (delta !== 0) {
+      const shift = flip ? delta : -delta;
+      for (let l = low[below]!; l <= lim[below]!; l++) rank[byLim[l]!] = rank[byLim[l]!]! + shift;
+    }
+    const value = cut[leave]!;
+    const top = climb(ev[enter]!, ew[enter]!, value, true);
+    climb(ew[enter]!, ev[enter]!, value, false);
+    cut[enter] = -value;
+    cut[leave] = 0;
+    treeEdge[leave] = 0;
+    treeEdge[enter] = 1;
+    for (const x of [ev[leave]!, ew[leave]!]) {
+      const list = tAdj[x]!;
+      list.splice(list.indexOf(leave), 1);
+    }
+    tAdj[ev[enter]!]!.push(enter);
+    tAdj[ew[enter]!]!.push(enter);
+    number(top, par[top]!, low[top]!);
+  }
+  return true;
 }
 
 /** Spread evenly: rooms side by side, centred in [start, start + span]. */

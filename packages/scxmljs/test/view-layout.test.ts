@@ -26,7 +26,7 @@ const lay = (
   extra: { maxWidth?: number; portals?: boolean; engine?: "nested" | "layered" } = {},
 ) =>
   layoutChart(model.root, {
-    engine: extra.engine,
+    engine: extra.engine ?? (process.env.ENGINE as "layered" | undefined),
     direction,
     collapsed,
     maxWidth: extra.maxWidth,
@@ -235,7 +235,9 @@ describe("layoutChart", async () => {
       const l = lay(m, direction);
       check(l);
       const box = (id: string) => l.boxes.find((b) => b.node.id === id)!.rect;
-      const across = (r: Rect) => (direction === "down" ? r.x + r.w / 2 : r.y + r.h / 2);
+      // (where a box starts across the layers: boxes grow to give their edges room, so a column is
+      // boxes that start level, not boxes of one middle)
+      const across = (r: Rect) => (direction === "down" ? r.x : r.y);
       // the chain reads straight on: every step to the next check is one straight line, and the
       // checks stay in one column (no drift: each within a box's width of the first)
       CHECKS.forEach((id, i) => {

@@ -49,6 +49,8 @@ const INSET = 4;
 /** the cost of a pixel of the drawing's extent across the layers, and of a box's growth past its text */
 const EXTENT = 1;
 const GROW = 4;
+/** the pull between the tops of two boxes an edge joins: a chain of states keeps level */
+const LEVEL = 1;
 /** positions by network simplex (Brandes and Köpf alone when it cannot run) */
 const OPTIMISE = true;
 
@@ -111,6 +113,20 @@ const tp = (p: Point, down: boolean): Point => (down ? { x: p.y, y: p.x } : p);
 const tr = (r: Rect, down: boolean): Rect => (down ? { x: r.y, y: r.x, w: r.h, h: r.w } : r);
 
 export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout {
+  // running down, a drawing wider than `maxWidth` wraps its parallel regions into fewer columns, down to one
+  if (opts.direction !== "down" || opts.maxWidth === undefined) return layoutWith(root, opts);
+  const full = layoutWith(root, opts);
+  if (full.width <= opts.maxWidth) return full;
+  const regions = (s: StateNode): number => Math.max(s.kind === "parallel" ? s.children.length : 0, ...[...s.children].map(regions));
+  for (let k = regions(root) - 1; k >= 1; k--) {
+    const l = layoutWith(root, opts, k);
+    if (l.width <= opts.maxWidth || k === 1) return l;
+  }
+  return full;
+}
+
+/** The layout, a parallel's regions in rows of at most `columns` (running down: across the page). */
+function layoutWith(root: StateNode, opts: LayoutOptions, columns = Number.POSITIVE_INFINITY): ChartLayout {
   const down = opts.direction === "down";
   const sp: Spacing = { ...SPACING, ...opts.spacing };
   const collapsed = opts.collapsed ?? new Set<StateNode>();
@@ -244,6 +260,22 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
         pred.get(b)!.add(a);
       }
   }
+  // wrapped regions: each row of them after the row before
+  const regionRows = new Map<StateNode, StateNode[][]>();
+  for (const c of containers) {
+    if (c.kind !== "parallel") continue;
+    const regs = kidsOf(c).sort((a, b) => (rank.get(a) ?? 0) - (rank.get(b) ?? 0));
+    const rows: StateNode[][] = [];
+    for (let i = 0; i < regs.length; i += Number.isFinite(columns) ? columns : regs.length)
+      rows.push(regs.slice(i, i + (Number.isFinite(columns) ? columns : regs.length)));
+    regionRows.set(c, rows);
+    for (let r = 0; r + 1 < rows.length; r++)
+      for (const a of rows[r]!.flatMap(leavesOf))
+        for (const b of rows[r + 1]!.flatMap(leavesOf)) {
+          succ.get(a)!.add(b);
+          pred.get(b)!.add(a);
+        }
+  }
   const rankOf = new Map<StateNode, number>();
   for (const s of order) rankOf.set(s, Math.max(0, ...[...pred.get(s)!].map((p) => rankOf.get(p)! + 1)));
   // a leaf with nothing coming in waits until just before where it goes
@@ -270,20 +302,16 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     return s;
   };
   for (const c of containers) spanOf(c);
-  for (const c of containers) if (c.kind === "parallel") for (const k of kidsOf(c)) if (span.has(k)) span.set(k, { ...span.get(c)! });
-  // a region inside a region: the outer one's widening reaches it too
-  for (let changed = true; changed; ) {
-    changed = false;
-    for (const c of containers) {
-      const s = span.get(c)!;
-      for (const k of kidsOf(c)) {
-        const ks = span.get(k);
-        if (!ks || c.kind !== "parallel") continue;
-        if (ks.min !== s.min || ks.max !== s.max) {
-          span.set(k, { ...s });
-          changed = true;
-        }
-      }
+  // a parallel's regions span its row of them (all of it, unwrapped), parents before children
+  for (const c of containers) {
+    const rows = regionRows.get(c);
+    if (!rows) continue;
+    for (const row of rows) {
+      const ss = row.filter((k) => span.has(k)).map((k) => span.get(k)!);
+      const own = row.filter((k) => !span.has(k)).map((k) => layerOfLeaf(k));
+      const all = rows.length === 1 ? [span.get(c)!] : [...ss, ...own.map((l) => ({ min: l, max: l }))];
+      const rs = { min: Math.min(...all.map((x) => x.min)), max: Math.max(...all.map((x) => x.max)) };
+      for (const k of row) if (span.has(k)) span.set(k, { ...rs });
     }
   }
   const covers = (c: StateNode, l: number) => {
@@ -359,6 +387,40 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     for (let n: StateNode = c; n.parent; n = n.parent) if (covers(n, l)) return n;
     return root;
   }
+  // a final many others lead into (a shared error final): its edges are a trunk
+  const sources = new Map<StateNode, Set<StateNode>>();
+  for (const e of edges)
+    if (e.kind === "forward" || e.kind === "back") (sources.get(e.to) ?? sources.set(e.to, new Set()).get(e.to)!).add(e.from);
+  const trunkTarget = (st: StateNode) => st.kind === "final" && (sources.get(st)?.size ?? 0) >= 3;
+  // the edges into such a final share their lines where they run side by side: in each layer, the dummies
+  // of the edges into it (the same way round, in the same container) are one node, so a
+  // dozen refusals into a shared final are one trunk past their labels, not a dozen lines
+  {
+    const groups = new Map<string, GEdge[]>();
+    for (const e of edges) {
+      if (e.kind !== "forward" && e.kind !== "back") continue;
+      const key = `${e.to.id}|${e.reversed}`;
+      (groups.get(key) ?? groups.set(key, []).get(key)!).push(e);
+    }
+    const merged = new Set<GNode>();
+    for (const group of groups.values()) {
+      if (group.length < 2 || !trunkTarget(group[0]!.to)) continue;
+      const shared = new Map<string, GNode>();
+      for (const e of group)
+        e.chain = e.chain.map((n) => {
+          if (n.kind !== "dummy") return n;
+          const key = `${n.layer}|${n.cluster.id}`;
+          const keep = shared.get(key);
+          if (!keep) {
+            shared.set(key, n);
+            return n;
+          }
+          merged.add(n);
+          return keep;
+        });
+    }
+    if (merged.size) all.splice(0, all.length, ...all.filter((n) => !merged.has(n)));
+  }
   const lastLayer = Math.max(0, ...all.map((n) => n.layer));
   const nLayers = lastLayer + 1;
 
@@ -366,6 +428,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
   const ups = new Map<GNode, GNode[]>(all.map((n) => [n, []]));
   const downs = new Map<GNode, GNode[]>(all.map((n) => [n, []]));
   const link = (a: GNode, b: GNode) => {
+    if (downs.get(a)!.includes(b)) return;
     downs.get(a)!.push(b);
     ups.get(b)!.push(a);
   };
@@ -417,12 +480,15 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
       }
     clusterKey = new Map([...sum].map(([c, v]) => [c, v.s / v.n]));
   };
+  // a state many others lead into (a shared error final) and the lines into it go after the rest of
+  // their container, in every layer: the main path runs on undisturbed, the trunk beside it
+  const aside = (n: GNode) => (n.kind === "box" ? trunkTarget(n.state!) : !!n.edge && !n.edge.loop && trunkTarget(n.edge.to));
   const arrange = (l: number, key: (n: GNode) => number): GNode[] => {
     const build = (c: StateNode, members: GNode[]): GNode[] => {
       const groups = new Map<StateNode, GNode[]>();
       const items: { key: number; tie: number; nodes: () => GNode[] }[] = [];
       for (const n of members) {
-        if (n.cluster === c) items.push({ key: key(n), tie: docKey.get(n)!, nodes: () => [n] });
+        if (n.cluster === c) items.push({ key: key(n) + (aside(n) ? 1 : 0), tie: docKey.get(n)!, nodes: () => [n] });
         else {
           const k = childOf(c, n.cluster)!;
           (groups.get(k) ?? groups.set(k, []).get(k)!).push(n);
@@ -768,10 +834,17 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
         const gap = sep(a, b) - (isBox(a) ? a.cross / 2 : 0) - (isBox(b) ? b.cross / 2 : 0);
         constrain(bottomVar.get(a)!, topVar.get(b)!, Math.ceil(gap));
       }
-    for (const b of boxNode.values())
-      constrain(topVar.get(b)!, bottomVar.get(b)!, Math.ceil(textCross.get(b)!), b.state!.kind === "final" ? 20 : GROW);
+    // a box grows past its text at a price; a final keeps its size (its arrows share a point instead)
+    for (const b of boxNode.values()) {
+      const text = Math.ceil(textCross.get(b)!);
+      constrain(topVar.get(b)!, bottomVar.get(b)!, text, b.state!.kind === "final" ? 1000 : GROW);
+    }
     const portVar = new Map<string, number>();
     const pull: [number, number, number][] = []; // a, b, weight
+    // a node more than one edge runs through: a trunk's
+    const through = new Map<GNode, number>();
+    for (const e of edges) for (const c of e.chain) through.set(c, (through.get(c) ?? 0) + 1);
+    const shared = (v: GNode) => (through.get(v) ?? 0) > 1;
     const portLinked = new Set<string>();
     const portRuns: { top: number; ports: number[]; gaps: number[] }[] = [];
     for (const b of boxNode.values()) {
@@ -782,6 +855,8 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
         if (!sorted.length) continue;
         let prev = -1;
         let prevArrow = false;
+        // arrows that share a side pull lightly: they may share a point, and all but one bend
+        const arrows = sorted.filter((v) => !!v.edge && !v.edge.loop && v.edge.to === b.state).length;
         const run = { top, ports: [] as number[], gaps: [] as number[] };
         portRuns.push(run);
         for (const v of sorted) {
@@ -792,7 +867,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
           constrain(pv, bottom, INSET);
           // a line follows the box it leaves before the one it reaches (a tie leaves it level with neither)
           const arrow = !!v.edge && !v.edge.loop && v.edge.to === b.state;
-          pull.push([pv, topVar.get(v)!, arrow ? 8 : 10]);
+          pull.push([pv, topVar.get(v)!, arrow ? (arrows > 1 ? 2 : 8) : 10]);
           // arrows coming in may share a point (a trunk); an edge leaving keeps its own
           const gap = arrow && prevArrow ? 0 : sp.edge;
           if (prev >= 0) constrain(prev, pv, gap);
@@ -806,8 +881,16 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     for (const u of nodes)
       for (const v of downs.get(u) ?? []) {
         if (portLinked.has(`${u.id}|${v.id}`) || portLinked.has(`${v.id}|${u.id}`)) continue;
-        pull.push([topVar.get(u)!, topVar.get(v)!, 32]);
+        // a line joining a trunk bends anyway, all but one: it pulls as lightly as an arrow's end
+        pull.push([topVar.get(u)!, topVar.get(v)!, shared(u) !== shared(v) ? 1 : 32]);
       }
+    // two boxes an edge joins keep level, a little: a chain of states reads as a row, not a staircase
+    // (a shared final is no part of the row)
+    for (const e of edges) {
+      const a = boxNode.get(e.from);
+      const b = boxNode.get(e.to);
+      if (a && b && a !== b && !e.loop && !trunkTarget(e.to)) pull.push([topVar.get(a)!, topVar.get(b)!, LEVEL]);
+    }
     // the drawing's extent across the layers costs a little too, so nothing spreads for nothing
     const extent = n++;
     for (const v of nodes) constrain(bottomVar.get(v)!, extent, isBox(v) ? 0 : Math.ceil(v.cross / 2));
@@ -1061,7 +1144,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
   const rowsOf = layers.map((layer) => {
     if (!down) return 1;
     const rows: number[] = [];
-    for (const n of [...layer].filter((m) => m.kind === "label" && m.along > 0 && m.edge?.loop !== m).sort((a, b) => a.y - b.y)) {
+    for (const n of [...layer].filter((m) => m.kind === "label" && m.along > 0).sort((a, b) => a.y - b.y)) {
       let r = rows.findIndex((end) => end + sp.label <= n.y - n.cross / 2);
       if (r < 0) r = rows.push(Number.NEGATIVE_INFINITY) - 1;
       rows[r] = n.y + n.cross / 2;
@@ -1248,14 +1331,17 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     }
   }
   /** an edge's stations across the layers: its tail end, its chain's nodes, its head end */
-  const stations = new Map<GEdge, { layer: number; y: number }[]>();
+  const stations = new Map<GEdge, { layer: number; y: number; node?: GNode }[]>();
+  /** how many edges run through each node (more than one: a shared trunk) */
+  const users = new Map<GNode, number>();
+  for (const e of edges) for (const n of e.chain) users.set(n, (users.get(n) ?? 0) + 1);
   for (const e of edges) {
     if (e.loop) continue;
     const t0 = endLayer(e.tail, false);
     const t1 = endLayer(e.head, true);
     const st = [
       { layer: t0, y: portOf.get(`${edgeIdOf(e)}|false`)!.y },
-      ...e.chain.map((n) => ({ layer: n.layer, y: n.y })),
+      ...e.chain.map((n) => ({ layer: n.layer, y: n.y, node: n })),
       { layer: t1, y: portOf.get(`${edgeIdOf(e)}|true`)!.y },
     ];
     stations.set(e, st);
@@ -1284,7 +1370,10 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
     }
     // bends into one shared arrow point are one trunk: one channel
     const trunk = (b: Bend) => {
-      const last = stations.get(b.edge)!.at(-1)!;
+      const st = stations.get(b.edge)!;
+      const next = st.find((x) => x.layer === l + 1);
+      if (next?.node && (users.get(next.node) ?? 0) > 1) return `node ${next.node.id}`;
+      const last = st.at(-1)!;
       return b.edge.reversed || Math.abs(b.y1 - last.y) > 0.5 || last.layer !== l + 1 ? undefined : `${b.edge.head.state.id}|${b.y1}`;
     };
     const slots = new Map<string, number>();
@@ -1321,7 +1410,14 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
 
   // ── the boxes, in canonical coordinates ──
   const canonRect = new Map<StateNode, Rect>();
-  for (const [s, n] of boxNode) canonRect.set(s, { x: layerX[n.layer]!, y: n.y - n.cross / 2, w: n.along, h: n.cross });
+  // everything that starts in a layer starts at one line, past the starts of only its own containers
+  // that begin there (running down: a box beside a container starts level with the container's top)
+  const startOf = (st: StateNode, l: number) => {
+    let x = layerX[l]! - startNeed[l]!;
+    for (let a = st.parent; a; a = a.parent) if (span.get(a)?.min === l) x += startCost(a);
+    return x;
+  };
+  for (const [s, n] of boxNode) canonRect.set(s, { x: startOf(s, n.layer), y: n.y - n.cross / 2, w: n.along, h: n.cross });
   for (const c of [...containers].reverse()) {
     const s = span.get(c)!;
     if (c.kind === "scxml") continue;
@@ -1331,7 +1427,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
       tops.push(border(c, l, "top").y);
       bottoms.push(border(c, l, "bottom").y);
     }
-    const left = layerX[s.min]! - startChain.get(c)!;
+    const left = startOf(c, s.min);
     const right = layerX[s.max]! + layerW[s.max]! + endChain.get(c)!;
     canonRect.set(c, { x: left, y: Math.min(...tops), w: right - left, h: Math.max(...bottoms) - Math.min(...tops) });
   }
@@ -1372,7 +1468,7 @@ export function layoutLayered(root: StateNode, opts: LayoutOptions): ChartLayout
         { x: xl, y: yc + half },
         { x: b.x + b.w, y: yc + half },
       ];
-      if (label) label = { ...label, x: xl + sp.label, y: n.y - n.cross / 2 };
+      if (label) label = { ...label, x: xl + sp.label + (labelRow.get(n) ?? 0) * (labelAlong(n.layer) + sp.label), y: n.y - n.cross / 2 };
     } else {
       const st = stations.get(e)!;
       pts = [{ x: endX(e.tail, false), y: st[0]!.y }];

@@ -10,6 +10,7 @@
  *   bun scripts/layout-metrics.ts --json out.json write everything, to compare runs
  *   bun scripts/layout-metrics.ts --max-width 550 …  as laid out for a phone
  *   bun scripts/layout-metrics.ts --compare a.json b.json
+ *   bun scripts/layout-metrics.ts --gates a.json b.json   b against a: what a new layout must meet
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
@@ -17,7 +18,14 @@ import { Glob } from "bun";
 import { Window } from "happy-dom";
 import { compile, type StateNode, type TransitionNode } from "../packages/scxmljs/src/model.ts";
 import { parseSCXML } from "../packages/scxmljs/src/session.ts";
-import { type ChartLayout, type Direction, layoutChart, portalTransitions, type Rect } from "../packages/scxmljs/src/view/layout.ts";
+import {
+  type ChartLayout,
+  type Direction,
+  layoutChart,
+  type Point,
+  portalTransitions,
+  type Rect,
+} from "../packages/scxmljs/src/view/layout.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const GLOBS = [
@@ -49,6 +57,14 @@ export interface Metrics {
   labelOverlaps: number;
   /** mean distance from a label to the box its transition leaves, px */
   labelDistance: number;
+  /** pairs of segments of two different edges that cross */
+  crossings: number;
+  /** steps of under 12px between two bends: a port and its lane landing almost level */
+  kinks: number;
+  /** labels whose middle is not on their own edge (self loops' sit beside the loop) */
+  labelsOff: number;
+  /** the fastest of three layouts, ms */
+  ms: number;
 }
 
 const parser = new new Window().DOMParser() as unknown as DOMParser;
@@ -82,7 +98,17 @@ function measure(s: StateNode, collapsed: boolean) {
 const overlap = (a: Rect, b: Rect, slack = 0.5) =>
   a.x + slack < b.x + b.w && b.x + slack < a.x + a.w && a.y + slack < b.y + b.h && b.y + slack < a.y + a.h;
 
-export function metrics(chart: string, layout: ChartLayout): Metrics {
+const crosses = (a: Point, b: Point, c: Point, d: Point) => {
+  const side = (p: Point, q: Point, r: Point) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  return side(c, d, a) * side(c, d, b) < -1e-6 && side(a, b, c) * side(a, b, d) < -1e-6;
+};
+const near = (c: Point, a: Point, b: Point) =>
+  Math.hypot(
+    Math.max(Math.min(a.x, b.x), Math.min(Math.max(a.x, b.x), c.x)) - c.x,
+    Math.max(Math.min(a.y, b.y), Math.min(Math.max(a.y, b.y), c.y)) - c.y,
+  );
+
+export function metrics(chart: string, layout: ChartLayout, ms = 0): Metrics {
   const boxes = layout.boxes.filter((b) => b.kind !== "root");
   const leaves = boxes.filter((b) => !boxes.some((k) => k.node.parent === b.node));
   const area = layout.width * layout.height || 1;
@@ -109,6 +135,21 @@ export function metrics(chart: string, layout: ChartLayout): Metrics {
   }
   let labelOverlaps = 0;
   for (const e of layout.edges) if (e.label && leaves.some((b) => overlap(b.rect, e.label!, 1))) labelOverlaps++;
+  const segs = layout.edges.map((e) => e.points.slice(1).map((b, i) => [e.points[i]!, b] as const));
+  let crossings = 0;
+  for (let i = 0; i < segs.length; i++)
+    for (let j = i + 1; j < segs.length; j++)
+      for (const [a, b] of segs[i]!) for (const [c, d] of segs[j]!) if (crosses(a, b, c, d)) crossings++;
+  let kinks = 0;
+  let labelsOff = 0;
+  for (const e of layout.edges) {
+    const p = e.points;
+    for (let i = 1; i + 2 < p.length; i++) if (Math.abs(p[i + 1]!.x - p[i]!.x) + Math.abs(p[i + 1]!.y - p[i]!.y) < 12) kinks++;
+    if (e.label && e.kind !== "self") {
+      const c = { x: e.label.x + e.label.w / 2, y: e.label.y + e.label.h / 2 };
+      if (!p.slice(1).some((b, i) => near(c, p[i]!, b) <= 1.5)) labelsOff++;
+    }
+  }
   return {
     chart,
     portals: portals.size,
@@ -126,6 +167,10 @@ export function metrics(chart: string, layout: ChartLayout): Metrics {
     boxOverlaps,
     labelOverlaps,
     labelDistance: labelled ? labelDistance / labelled : 0,
+    crossings,
+    kinks,
+    labelsOff,
+    ms,
   };
 }
 
@@ -142,10 +187,17 @@ async function measureAll(): Promise<Metrics[]> {
       continue; // charts that need files we don't provide
     }
     portals = process.env.NO_PORTALS ? new Set() : portalTransitions(model.root);
-    for (const direction of ["down", "right"] as const)
-      out.push(
-        metrics(relative(ROOT, join(ROOT, file)), layoutChart(model.root, { direction, measure, labelSize, portals, maxWidth: MAX_WIDTH })),
-      );
+    for (const direction of ["down", "right"] as const) {
+      const run = () => layoutChart(model.root, { direction, measure, labelSize, portals, maxWidth: MAX_WIDTH });
+      let ms = Infinity;
+      let layout = run();
+      for (let i = 0; i < 3; i++) {
+        const t = performance.now();
+        layout = run();
+        ms = Math.min(ms, performance.now() - t);
+      }
+      out.push(metrics(relative(ROOT, join(ROOT, file)), layout, ms));
+    }
   }
   return out;
 }
@@ -161,6 +213,10 @@ function totals(list: Metrics[]) {
     boxOverlaps: list.reduce((s, m) => s + m.boxOverlaps, 0),
     labelOverlaps: list.reduce((s, m) => s + m.labelOverlaps, 0),
     labelDistance: list.reduce((s, m) => s + (m.labelDistance ?? 0), 0) / n,
+    crossings: list.reduce((s, m) => s + (m.crossings ?? 0), 0),
+    kinks: list.reduce((s, m) => s + (m.kinks ?? 0), 0),
+    labelsOff: list.reduce((s, m) => s + (m.labelsOff ?? 0), 0),
+    ms: list.reduce((s, m) => s + (m.ms ?? 0), 0),
   };
 }
 
@@ -186,13 +242,45 @@ function summary(label: string, list: Metrics[]) {
   for (const dir of ["down", "right"] as const) {
     const t = totals(list.filter((m) => m.direction === dir));
     console.log(
-      `${label} ${dir.padEnd(5)}: ${t.charts} charts, area ${(t.area / 1e6).toFixed(2)} Mpx², mean fill ${(t.meanFill * 100).toFixed(1)}%, edges ${t.edgeLength} px, ${t.bends} bends, overlaps ${t.boxOverlaps} boxes / ${t.labelOverlaps} labels, labels ${t.labelDistance.toFixed(1)} px from their source`,
+      `${label} ${dir.padEnd(5)}: ${t.charts} charts, area ${(t.area / 1e6).toFixed(2)} Mpx², mean fill ${(t.meanFill * 100).toFixed(1)}%, edges ${t.edgeLength} px, ${t.bends} bends, overlaps ${t.boxOverlaps} boxes / ${t.labelOverlaps} labels, labels ${t.labelDistance.toFixed(1)} px from their source, ${t.crossings} crossings, ${t.kinks} kinks, ${t.labelsOff} labels off their edge, ${t.ms.toFixed(0)} ms`,
     );
   }
 }
 
+/**
+ * What a new layout must meet against the current one (`a`), over every chart in both directions:
+ * every label on its own edge but a self loop's, no kinks, no overlaps, no more crossings or bends,
+ * at most 10% more area, and no chart more than half again slower than the slowest now (timing is noisy).
+ */
+function gates(a: Metrics[], b: Metrics[]): boolean {
+  const ta = totals(a);
+  const tb = totals(b);
+  const slowest = (l: Metrics[]) => Math.max(...l.map((m) => m.ms ?? 0));
+  const rows: [string, string, string, boolean][] = [
+    ["labels off their edge", String(ta.labelsOff), String(tb.labelsOff), tb.labelsOff === 0],
+    ["kinks", String(ta.kinks), String(tb.kinks), tb.kinks === 0],
+    [
+      "overlaps (boxes / labels)",
+      `${ta.boxOverlaps} / ${ta.labelOverlaps}`,
+      `${tb.boxOverlaps} / ${tb.labelOverlaps}`,
+      tb.boxOverlaps + tb.labelOverlaps === 0,
+    ],
+    ["crossings", String(ta.crossings), String(tb.crossings), tb.crossings <= ta.crossings],
+    ["bends", String(ta.bends), String(tb.bends), tb.bends <= ta.bends],
+    ["area, Mpx²", (ta.area / 1e6).toFixed(2), (tb.area / 1e6).toFixed(2), tb.area <= ta.area * 1.1],
+    ["slowest chart, ms", slowest(a).toFixed(1), slowest(b).toFixed(1), slowest(b) <= slowest(a) * 1.5],
+  ];
+  const w = Math.max(...rows.map((r) => r[0].length));
+  for (const [name, x, y, ok] of rows) console.log(`${ok ? "✓" : "✗"} ${name.padEnd(w)}  ${x.padStart(10)} → ${y}`);
+  return rows.every((r) => r[3]);
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
+  if (args[0] === "--gates") {
+    const read = (f: string) => JSON.parse(readFileSync(f, "utf8")) as Metrics[];
+    process.exit(gates(read(args[1]!), read(args[2]!)) ? 0 : 1);
+  }
   if (args[0] === "--compare") {
     const read = (f: string) => JSON.parse(readFileSync(f, "utf8")) as Metrics[];
     const a = read(args[1]!);

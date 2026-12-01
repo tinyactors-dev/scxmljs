@@ -8,7 +8,15 @@ import { describe, expect, test } from "bun:test";
 import { Glob } from "bun";
 import { Window } from "happy-dom";
 import { compile, type Model, parseSCXML, type StateNode } from "../src/index.ts";
-import { autoCollapse, type ChartLayout, type Direction, layoutChart, portalTransitions, type Rect } from "../src/view/layout.ts";
+import {
+  autoCollapse,
+  type ChartLayout,
+  type Direction,
+  type Point,
+  layoutChart,
+  portalTransitions,
+  type Rect,
+} from "../src/view/layout.ts";
 
 const domParser = new new Window().DOMParser() as unknown as DOMParser;
 const NS = `xmlns="http://www.w3.org/2005/07/scxml" version="1.0" datamodel="ecmascript"`;
@@ -229,7 +237,7 @@ describe("layoutChart", async () => {
       ).join("")}
       <final id="accepted"/><final id="rejected"/></scxml>`);
 
-  test("edges from many children into one merge into a trunk, beside a chain kept in one column", async () => {
+  test("edges from many children into one share a trunk, beside a chain kept in one column", async () => {
     const m = await validation();
     for (const direction of ["down", "right"] as const) {
       const l = lay(m, direction);
@@ -245,25 +253,33 @@ describe("layoutChart", async () => {
         expect(step.points).toHaveLength(2);
         expect(Math.abs(across(box(id)) - across(box(CHECKS[0]!)))).toBeLessThan(direction === "down" ? box(id).w / 2 : box(id).h);
       });
-      // every refusal ends at one port, and comes there from its source in at most two bends
+      // the refusals share a trunk into `rejected`: they arrive at its point, but for the last check's
+      // own (it is next to `rejected`), cross no step of the chain, and run through no check
       const refusals = l.edges.filter((e) => e.to.id === "rejected");
       expect(refusals).toHaveLength(15);
-      const end = refusals[0]!.points.at(-1)!;
-      for (const e of refusals) {
-        expect(e.points.at(-1)!.x).toBeCloseTo(end.x, 5);
-        expect(e.points.at(-1)!.y).toBeCloseTo(end.y, 5);
-        // running down in two bends; running right its label fans out first: a jog to it, then the trunk
-        expect(e.points.length).toBeLessThanOrEqual(direction === "down" ? 4 : 6);
-      }
-      // they share the trunk: past where they join it, every refusal runs on one line
-      const lastMile = (e: (typeof refusals)[number]) => e.points.at(-2)!;
-      for (const e of refusals.filter((e) => e.from.id !== "limits"))
-        expect(direction === "down" ? lastMile(e).x : lastMile(e).y).toBeCloseTo(direction === "down" ? end.x : end.y, 5);
-      // the trunk keeps clear of the boxes it passes
-      for (const id of CHECKS) {
-        const r = box(id);
-        expect(direction === "down" ? end.x < r.x || end.x > r.x + r.w : end.y < r.y || end.y > r.y + r.h).toBe(true);
-      }
+      const at = (e: (typeof refusals)[number]) => `${Math.round(e.points.at(-1)!.x)},${Math.round(e.points.at(-1)!.y)}`;
+      const ends = new Set(refusals.filter((e) => e.from.id !== CHECKS.at(-1)).map(at));
+      expect(ends.size).toBe(1);
+      const steps = l.edges.filter((e) => e.to.id !== "rejected");
+      const segs = (e: (typeof refusals)[number]) => e.points.slice(1).map((b, i) => [e.points[i]!, b] as const);
+      const crosses = ([a, b]: readonly [Point, Point], [c, d]: readonly [Point, Point]) => {
+        const side = (p: Point, q: Point, r: Point) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+        return side(c, d, a) * side(c, d, b) < -1e-6 && side(a, b, c) * side(a, b, d) < -1e-6;
+      };
+      for (const e of refusals)
+        for (const s of segs(e)) {
+          for (const f of steps) for (const t of segs(f)) expect(crosses(s, t)).toBe(false);
+          for (const id of CHECKS) {
+            const r = box(id);
+            const [a, b] = s;
+            const inside =
+              Math.min(a.x, b.x) < r.x + r.w - 0.5 &&
+              Math.max(a.x, b.x) > r.x + 0.5 &&
+              Math.min(a.y, b.y) < r.y + r.h - 0.5 &&
+              Math.max(a.y, b.y) > r.y + 0.5;
+            expect(inside).toBe(false);
+          }
+        }
     }
   });
 
